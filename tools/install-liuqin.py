@@ -235,6 +235,8 @@ def parse_arguments(argv=None):
     parser.add_argument('--enable-rescue', action='store_true',
                         help='Enable USB developer mode and provision the host SSH public key')
     parser.add_argument('--ssh-public-key', type=Path, help='Public key for --enable-rescue (default: host ed25519 key)')
+    parser.add_argument('--disable-slpi', action='store_true',
+                        help='Disable the sensor processor before Ubuntu first boot; disables automatic rotation')
     return parser, parser.parse_args(argv)
 
 
@@ -738,8 +740,9 @@ def install_root_command(boot_id, base_url, bundle, manifest, args, rom_images):
 
     The seven fixed arguments come first, then the options in this order:
     ENABLE-USB-RESCUE (--enable-rescue), KEEP-HOME (--keep-home: check and keep
-    the existing LIUQIN_HOME filesystem instead of formatting it), and in the
-    dual layout SWITCH-STORE with its eight fields, which is always last.
+    the existing LIUQIN_HOME filesystem instead of formatting it), DISABLE-SLPI
+    (--disable-slpi), and in the dual layout SWITCH-STORE with its eight fields,
+    which is always last.
     """
     install = ['sh', '/usr/lib/liuqin/install-root.sh', boot_id, base_url + '/rootfs.tar.gz',
                manifest['files']['rootfs.tar.gz'], str((bundle / 'rootfs.tar.gz').stat().st_size),
@@ -748,6 +751,8 @@ def install_root_command(boot_id, base_url, bundle, manifest, args, rom_images):
         install.append('ENABLE-USB-RESCUE')
     if args.keep_home:
         install.append('KEEP-HOME')
+    if args.disable_slpi:
+        install.append('DISABLE-SLPI')
     if args.layout == 'dual':
         install += switch_store_arguments(base_url, manifest['files']['boot.img'], bundle / 'boot.img',
                                           rom_images[ANDROID_BOOT_IMAGE])

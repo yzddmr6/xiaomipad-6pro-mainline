@@ -19,7 +19,7 @@ This project is only for the **Xiaomi Pad 6 Pro (liuqin, SM8475)**. Other Xiaomi
 
 - **This is an experimental project.** Installation unlocks, repartitions and erases the tablet; a mistake can leave it unable to start. Follow the installation guide and keep your backups.
 - **Data loss**: unlocking the bootloader and performing an initial installation erase user data. Back up your files first.
-- **Validated only on the 256 GB model.** The 128 GB and 512 GB models share the factory partition structure and are accepted by the installer, but they are not validated; modified partition layouts are not supported. The installer repartitions the tail of the disk; do not bypass its checks.
+- **Capacity compatibility.** The 256 GB model has been validated. Dual boot has also been verified on one 128 GB unit with Samsung `KLUDG4UHGC-B0E1` storage using a development image with the UFS fix. See [128 GB dual boot](docs/INSTALL-TESTING.en.md#128-gb-dual-boot). Other 128 GB storage variants and 512 GB units still need validation. The installer requires a recognized factory or project layout.
 - **Dual boot**: the dual-boot layout keeps stock Android. Both systems boot from slot A, and switching writes the other system's boot image into `boot_a`. Never use KernelSU's "install to inactive slot", never run the stock `flash_all` script again, and keep system updates frozen; see the slot rules in the [installation steps](docs/INSTALL-TESTING.en.md#switching-between-the-systems).
 - **Recovery preparation**: obtain the matching stock firmware and read the [data and recovery instructions](docs/FLASHING.en.md#data-and-recovery) before installing.
 - **Hardware limitations**: some features are incomplete. Review the hardware support table below.
