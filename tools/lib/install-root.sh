@@ -3,20 +3,20 @@
 # Device-side installer, intended only for the dedicated read-only RAM image.
 set -eu
 die() { printf 'liuqin-install: %s\n' "$*" >&2; exit 1; }
-usage='usage: install-root.sh BOOT_ID ROOTFS_URL SHA256 BYTES ERASE-LIUQIN-USERDATA ROOT_PARTNAME HOME_PARTNAME [ENABLE-USB-RESCUE] [KEEP-HOME] [SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES]'
+usage='usage: install-root.sh BOOT_ID ROOTFS_URL SHA256 BYTES ERASE-LIUQIN-USERDATA ROOT_PARTNAME HOME_PARTNAME [ENABLE-USB-RESCUE] [KEEP-HOME] [DISABLE-SLPI] [SWITCH-STORE ubuntu URL SHA256 BYTES android URL SHA256 BYTES]'
 [ "$#" -ge 7 ] || die "$usage"
 [ "$5" = ERASE-LIUQIN-USERDATA ] || die 'explicit data-erasure acknowledgement required'
 root_name=$6
 home_name=$7
-# The options follow the seven fixed arguments.  ENABLE-USB-RESCUE and
-# KEEP-HOME may each be given once, in either order (the host sends them in
-# the order of the usage line).  KEEP-HOME reinstalls the system and keeps the
-# existing LIUQIN_HOME filesystem.  The dual layout adds the switch store: the
+# The options follow the seven fixed arguments. ENABLE-USB-RESCUE, KEEP-HOME,
+# and DISABLE-SLPI may each be given once. KEEP-HOME reinstalls the system and
+# keeps the existing LIUQIN_HOME filesystem. The dual layout adds the switch store: the
 # Ubuntu and Android boot images that liuqin-switch rotates through boot_a,
 # fetched from the host like the root archive.  SWITCH-STORE and its eight
 # fields are always last.
 rescue=
 keep_home=
+disable_slpi=
 store=
 switch_store=${0%/*}/install-switch-store.sh
 store_ubuntu_url='' store_ubuntu_sha='' store_ubuntu_bytes=''
@@ -41,6 +41,10 @@ parse_options() { # the script's own arguments
 		KEEP-HOME)
 			[ -z "$keep_home" ] || die "option given twice: $1; $usage"
 			keep_home=$1
+			;;
+		DISABLE-SLPI)
+			[ -z "$disable_slpi" ] || die "option given twice: $1; $usage"
+			disable_slpi=$1
 			;;
 		SWITCH-STORE)
 			[ "$#" = 9 ] || die "$usage"
@@ -143,6 +147,10 @@ prepare_kept_state() {
  /bin/busybox chmod 0700 "$kh_state"
  if mount -t ext4 -o ro,noload "$root" /run/liuqin-old-root; then
   old_mounted=true
+  old_slpi=/run/liuqin-old-root/native-root/etc/liuqin-slpi-disabled
+  if [ -f "$old_slpi" ] && [ ! -L "$old_slpi" ] && [ ! -s "$old_slpi" ]; then
+   disable_slpi=DISABLE-SLPI
+  fi
   if sh "$kh_helper" snapshot "$kh_state" /run/liuqin-old-root/native-root; then
    kept_state=true
   else
@@ -267,6 +275,12 @@ fi
 PERSIST_SRC=/run/persist sh /usr/lib/liuqin/provision.sh /mnt/install/native-root
 if [ "$rescue" = ENABLE-USB-RESCUE ]; then
 	sh /usr/lib/liuqin/install-devmode.sh install /mnt/install/native-root
+fi
+if [ "$disable_slpi" = DISABLE-SLPI ]; then
+	slpi_marker=/mnt/install/native-root/etc/liuqin-slpi-disabled
+	[ ! -L "$slpi_marker" ] || die 'SLPI marker must not be a symlink'
+	: >"$slpi_marker"
+	chmod 0644 "$slpi_marker"
 fi
 # /home is a separate partition so that a later system reinstall can keep it.
 # The label is the identity here too; nofail keeps a missing or unreadable

@@ -4,6 +4,7 @@
 import hashlib
 import base64
 import importlib.util
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -454,6 +455,7 @@ with tempfile.TemporaryDirectory() as directory:
             (['ENABLE-USB-RESCUE', 'KEEP-HOME'] + arguments, accepted),
             (['KEEP-HOME', 'ENABLE-USB-RESCUE'] + arguments, accepted),
             (['KEEP-HOME', 'KEEP-HOME'], b'option given twice: KEEP-HOME'),
+            (['DISABLE-SLPI', 'DISABLE-SLPI'], b'option given twice: DISABLE-SLPI'),
             (['ENABLE-USB-RESCUE', 'KEEP-HOME', 'ENABLE-USB-RESCUE'], b'option given twice: ENABLE-USB-RESCUE'),
             (['KEEP-HOME', 'KEEP-HOME'] + arguments, b'option given twice: KEEP-HOME'),
             (['KEEP-HOME', 'KEEP-THE-HOME'], b'unsupported option: KEEP-THE-HOME'),
@@ -487,30 +489,29 @@ with tempfile.TemporaryDirectory() as directory:
     rom_images = {installer.ANDROID_BOOT_IMAGE: {'sha256': 'b' * 64, 'path': android}}
     fixed = ['sh', '/usr/lib/liuqin/install-root.sh', 'not-this-boot', 'http://192.168.7.1:8000/rootfs.tar.gz',
              'c' * 64, '6', 'ERASE-LIUQIN-USERDATA', installer.layout.ROOT_NAME, installer.layout.HOME_NAME]
-    for layout_mode in ('linux-only', 'dual'):
-        for enable_rescue in (False, True):
-            for keep_home in (False, True):
-                args = SimpleNamespace(layout=layout_mode, enable_rescue=enable_rescue, keep_home=keep_home)
-                built = installer.install_root_command('not-this-boot', 'http://192.168.7.1:8000', bundle,
-                                                       manifest, args, rom_images)
-                options = built[len(fixed):]
-                expected = (['ENABLE-USB-RESCUE'] if enable_rescue else []) + \
-                    (['KEEP-HOME'] if keep_home else [])
-                if layout_mode == 'dual':
-                    expected += installer.switch_store_arguments(
-                        'http://192.168.7.1:8000', 'a' * 64, bundle / 'boot.img',
-                        rom_images[installer.ANDROID_BOOT_IMAGE])
-                assert built[:len(fixed)] == fixed, built
-                assert options == expected, (layout_mode, enable_rescue, keep_home, built)
-                assert ('KEEP-HOME' in built) == keep_home, built
-                result = subprocess.run(['sh', str(project / 'tools/lib/install-root.sh'), *built[2:]],
-                                        capture_output=True)
-                assert result.returncode != 0 and accepted in result.stderr, (built, result.stderr)
+    for layout_mode, enable_rescue, keep_home, disable_slpi in product(
+            ('linux-only', 'dual'), (False, True), (False, True), (False, True)):
+        args = SimpleNamespace(layout=layout_mode, enable_rescue=enable_rescue,
+                               keep_home=keep_home, disable_slpi=disable_slpi)
+        built = installer.install_root_command('not-this-boot', 'http://192.168.7.1:8000', bundle,
+                                               manifest, args, rom_images)
+        options = built[len(fixed):]
+        expected = ([option for enabled, option in ((enable_rescue, 'ENABLE-USB-RESCUE'),
+                                                   (keep_home, 'KEEP-HOME'),
+                                                   (disable_slpi, 'DISABLE-SLPI')) if enabled])
+        if layout_mode == 'dual':
+            expected += installer.switch_store_arguments(
+                'http://192.168.7.1:8000', 'a' * 64, bundle / 'boot.img',
+                rom_images[installer.ANDROID_BOOT_IMAGE])
+        assert built[:len(fixed)] == fixed, built
+        assert options == expected, built
+        result = subprocess.run(['sh', str(project / 'tools/lib/install-root.sh'), *built[2:]],
+                                capture_output=True)
+        assert result.returncode != 0 and accepted in result.stderr, (built, result.stderr)
     # main() hands exactly this command to the tablet.
     assert 'install = install_root_command(boot_id, base, bundle, manifest, args, rom_images)' in \
         (project / 'tools/install-liuqin.py').read_text()
-print('PASS: the host sends KEEP-HOME only with --keep-home, after ENABLE-USB-RESCUE and before '
-      'SWITCH-STORE, and install-root.sh accepts every shape the host builds')
+print('PASS: install-root.sh accepts all host combinations of KEEP-HOME, DISABLE-SLPI and USB rescue')
 
 # What the tablet holds after the dual installation, as liuqin-switch sees it.
 # boot_a starts out as the stock Android image, whose AVB footer sits at the

@@ -3,13 +3,27 @@
 [中文](INSTALL-TESTING.md)
 
 This remains an experimental device port. Initial installation, first boot and the reinstall that
-keeps `/home` have been validated on a 256 GB unit. The 128 GB and 512 GB variants are admitted by the
-rules in the [installation guide](FLASHING.en.md) but have not been tested on real hardware. Keep the
-tablet attended and prepare a recovery plan.
+keeps `/home` have been validated on a 256 GB unit. One 128 GB unit has passed the dual-boot testing
+below. Other 128 GB storage variants and 512 GB units are admitted by the [installation guide](FLASHING.en.md)
+and still need device testing. Keep the tablet attended and prepare a recovery plan.
 
 The dual-boot layout boots both systems from slot A and switches between them by exchanging the boot
 image in `boot_a` (see [Switching Between the Systems](#switching-between-the-systems)). The Linux-only
 layout uses the same layout engine but has not been installed on hardware.
+
+## 128 GB dual boot
+
+Testing used a unit with Samsung `KLUDG4UHGC-B0E1` storage, stock firmware
+`OS2.0.6.0.VMYCNXM` and a development kernel based on v0.8.0. The kernel keeps
+Gear 4 PHY calibration and caps the negotiated UFS link at Gear 3. Use a complete
+matching bundle that includes this fix. In the `dual` install command below, use
+`--android-size 48G --root-size 32G`. This left about 25.8 GiB for `/home` on the tested unit.
+
+To reproduce the tested setup, add `--disable-slpi`. This tablet reset when SLPI
+started, so the installer option creates the [SLPI marker](#known-issues) before
+first boot. Automatic rotation is unavailable while SLPI is disabled.
+Reinstallation with `--keep-home` preserves the marker. This setup reached the
+HyperOS welcome screen and booted the installed Ubuntu GNOME desktop from internal storage.
 
 ## Installation Layouts
 

@@ -11,9 +11,10 @@ The system archive may be split into several files; the guide includes the joini
 
 Xiaomi Pad 6 Pro, codename `liuqin`, SM8475. Other Xiaomi Pad models are not
 compatible. Initial installation and first boot have been tested on a **256 GB
-unit**. Android recovery has not yet been independently validated. The 128 GB
-and 512 GB capacity variants are admitted by the rules below but have not been
-tested on real hardware; modified layouts are not supported. Do not change
+unit**. Android recovery has not yet been independently validated. One 128 GB
+unit with Samsung `KLUDG4UHGC-B0E1` storage has passed [dual-boot testing](INSTALL-TESTING.en.md#128-gb-dual-boot)
+with a development image. Other 128 GB storage variants and 512 GB units still
+need device testing. The installer requires a recognized factory or project layout. Do not change
 constants or bypass checks to force an installation.
 
 The bootloader must be unlocked and slot A active. Device-side checks require
