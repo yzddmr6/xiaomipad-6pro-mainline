@@ -1,0 +1,10 @@
+[Unit]
+Description=Save PMIC RTC delta-offset hourly
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
