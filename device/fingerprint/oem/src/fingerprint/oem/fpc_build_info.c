@@ -25,6 +25,7 @@
 #define RESPONSE_SIZE 64u
 #define KEYMASTER_RESPONSE_SIZE 960u
 #define PAYLOAD_SIZE 4096u
+#define DB_PAYLOAD_SIZE 262144u
 #define HAT_SIZE 69u
 
 static volatile sig_atomic_t operation_cancelled;
@@ -616,18 +617,18 @@ static int template_inventory(int fd, uint32_t session, uint32_t *loaded_count)
 	int result = 1;
 	uint32_t count = 0;
 	uint64_t authenticator_id = 0;
-	if (allocate_shared(fd, 112, &payload)) {
+	if (allocate_shared(fd, 256, &payload)) {
 		perror("allocate_template_metadata");
 		return 1;
 	}
 	uint32_t *words = payload.address;
 	words[0] = 11;
 	words[1] = 8;
-	words[2] = 5;
+	words[2] = 25;
 	int32_t enumerate_status = invoke_payload(fd, session, &payload);
 	printf("template_enumerate_app_status=0x%08x\n", (uint32_t)enumerate_status);
 	if (!enumerate_status) {
-		if (words[0] != 11 || words[1] != 8 || words[2] > 5) {
+		if (words[0] != 11 || words[1] != 8 || words[2] > 25) {
 			fprintf(stderr, "template_count_response_invalid=1\n");
 			goto out;
 		}
@@ -712,7 +713,9 @@ static int wait_finger_down(int fd, uint32_t session, int power_fd)
 	return wait_sensor_irq(power_fd, "down", 120000);
 }
 
-/* HAL fpc_tee_wait_finger_lost: 10/2, IRQ, 10/11, 10/1. */
+/* Keep OEM qualification, but also check real finger state when the
+ * edge was lost between CHECK_FINGER_LOST and WAIT_FINGER_LOST. A short
+ * timeout is not success: only the TA's CHECK_FINGER_LOST confirms lift. */
 static int wait_finger_lost(int fd, uint32_t session, int power_fd)
 {
 	int status = query(fd, session, SENSOR_CHECK_FINGER_LOST);
@@ -723,29 +726,42 @@ static int wait_finger_lost(int fd, uint32_t session, int power_fd)
 		return 0;
 	if (clear_pending_irq(power_fd, "before_up"))
 		return -1;
-	for (unsigned int attempt = 0; attempt < 600; attempt++) {
+	for (unsigned int attempt = 0; attempt < 480 && !operation_cancelled; attempt++) {
 		status = query(fd, session, SENSOR_WAIT_FINGER_LOST);
 		if (status < 0)
 			return -1;
 		if (status)
 			return status;
-		if (wait_sensor_irq(power_fd, "up", 30000))
-			return -1;
-		status = query(fd, session, SENSOR_CHECK_FINGER_STATE);
+		/* Cover a lift between the first check and arming. */
+		status = query(fd, session, SENSOR_CHECK_FINGER_LOST);
 		if (status < 0)
 			return -1;
-		if (!status) {
-			usleep(50000);
+		if (status) {
+			printf("finger_lift_confirmed=state_after_arm\n");
+			return 0;
+		}
+		struct pollfd event = { .fd = power_fd, .events = POLLIN };
+		int ready = poll(&event, 1, 250);
+		if (operation_cancelled)
+			return -1;
+		if (ready < 0 && errno == EINTR)
 			continue;
+		if (ready < 0 || (event.revents & (POLLERR | POLLHUP | POLLNVAL)))
+			return -1;
+		if (ready > 0 && (event.revents & POLLIN)) {
+			status = query(fd, session, SENSOR_CHECK_FINGER_STATE);
+			if (status < 0)
+				return -1;
 		}
 		status = query(fd, session, SENSOR_CHECK_FINGER_LOST);
 		if (status < 0)
 			return -1;
-		if (status)
+		if (status) {
+			printf("finger_lift_confirmed=%s\n", ready > 0 ? "irq_and_state" : "state_poll");
 			return 0;
-		usleep(50000);
+		}
 	}
-	fprintf(stderr, "finger_lost_wait_exhausted=600\n");
+	fprintf(stderr, "finger_lost_wait_exhausted_or_cancelled=1\n");
 	return -1;
 }
 
@@ -762,7 +778,7 @@ static int db_command(int fd, uint32_t session, uint32_t command,
 	uint32_t *words;
 	int status;
 
-	if (allocate_shared(fd, PAYLOAD_SIZE, &payload)) {
+	if (allocate_shared(fd, DB_PAYLOAD_SIZE, &payload)) {
 		perror("allocate_db_payload");
 		return -1;
 	}
@@ -786,7 +802,7 @@ static int db_command(int fd, uint32_t session, uint32_t command,
 
 static int store_database(int fd, uint32_t session, const char *path)
 {
-	uint8_t chunk[PAYLOAD_SIZE - 16];
+	static uint8_t chunk[DB_PAYLOAD_SIZE - 16];
 	uint32_t total = 0, remaining;
 	int file_fd = -1, status, result = -1, file_complete = 0;
 
@@ -854,7 +870,7 @@ out:
  */
 static int load_database(int fd, uint32_t session, const char *path)
 {
-	uint8_t chunk[PAYLOAD_SIZE - 16];
+	static uint8_t chunk[DB_PAYLOAD_SIZE - 16];
 	struct stat info;
 	uint32_t remaining;
 	int file_fd = -1, status, result = -1, started = 0;
@@ -1298,8 +1314,11 @@ int main(int argc, char **argv)
 		    (get_enrol_challenge(client_fd, client_session, &challenge) ||
 		     authorize_enrol(client_fd, client_session, hat_fd, challenge_fd, challenge)))
 			goto out;
-		if (query(client_fd, client_session, BIO_BEGIN_ENROL))
+		status = query(client_fd, client_session, BIO_BEGIN_ENROL);
+		if (status) {
+			printf("begin_enrol_failed=%d\n", status);
 			goto out;
+		}
 		if (bio_prepare) {
 			printf("bio_prepare=OK enrol_authorization=not_checked touch_not_collected template_not_created\n");
 			result = 0;
@@ -1331,8 +1350,10 @@ int main(int argc, char **argv)
 						fprintf(stderr, "end_enrol_not_submitted=1 fresh_authorization_failed=1\n");
 						goto out;
 					}
-					if (query(client_fd, client_session, BIO_END_ENROL))
+					uint32_t enrolled_tid = 0;
+					if (query_output(client_fd, client_session, BIO_END_ENROL, &enrolled_tid))
 						goto out;
+					printf("enrol_template_id=%u\n", enrolled_tid);
 					/* Fresh databases published as one FpPrint must contain
 					 * exactly one template; do not turn a 1:N gallery into a
 					 * single-finger desktop credential.
