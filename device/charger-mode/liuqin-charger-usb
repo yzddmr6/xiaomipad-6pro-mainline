@@ -5,8 +5,32 @@ set -eu
 bb=${LIUQIN_CHARGER_BUSYBOX:-/bin/busybox}
 gadget=/sys/kernel/config/usb_gadget/liuqin-charge
 root=/run/liuqin-charge
-mkdir -p "$root" "$gadget/strings/0x409" "$gadget/configs/c.1/strings/0x409"
-if [ -z "$(cat "$gadget/UDC" 2>/dev/null || true)" ]; then
+mkdir -p "$root"
+
+# Verify a peripheral UDC exists (or switch a confirmed SDP/CDP port to device
+# role) BEFORE creating/symlinking configfs nodes: writing dev_addr/host_addr
+# after linking ncm.usb0 returns -EBUSY on retry and aborts under set -eu.
+udc=$(cat "$gadget/UDC" 2>/dev/null || true)
+if [ -z "$udc" ]; then
+    set -- /sys/class/udc/*
+    if [ ! -e "$1" ]; then
+        type=$(cat /sys/class/power_supply/qcom-battmgr-usb/usb_type 2>/dev/null || :)
+        case "$type" in
+            SDP|CDP|*'[SDP]'*|*'[CDP]'*)
+                for role in /sys/class/usb_role/*/role; do
+                    [ ! -w "$role" ] || echo device >"$role"
+                done
+                for _i in 1 2 3 4 5 6 7 8 9 10; do
+                    set -- /sys/class/udc/*
+                    [ -e "$1" ] && break
+                    "$bb" usleep 100000 2>/dev/null || sleep 1
+                done ;;
+        esac
+        set -- /sys/class/udc/*
+        [ -e "$1" ] || exit 1
+    fi
+    udc=${1##*/}
+    mkdir -p "$gadget/strings/0x409" "$gadget/configs/c.1/strings/0x409" "$gadget/functions/ncm.usb0"
     echo 0x1d6b >"$gadget/idVendor"
     echo 0x0104 >"$gadget/idProduct"
     echo 0x0200 >"$gadget/bcdUSB"
@@ -20,28 +44,12 @@ if [ -z "$(cat "$gadget/UDC" 2>/dev/null || true)" ]; then
     echo 'liuqin charging status' >"$gadget/strings/0x409/product"
     echo 'Read-only charging status' >"$gadget/configs/c.1/strings/0x409/configuration"
     echo 900 >"$gadget/configs/c.1/MaxPower"
-    mkdir -p "$gadget/functions/ncm.usb0"
-    echo 02:00:00:00:66:02 >"$gadget/functions/ncm.usb0/dev_addr"
-    echo 02:00:00:00:66:01 >"$gadget/functions/ncm.usb0/host_addr"
-    [ -L "$gadget/configs/c.1/ncm.usb0" ] ||
+    if [ ! -L "$gadget/configs/c.1/ncm.usb0" ]; then
+        echo 02:00:00:00:66:02 >"$gadget/functions/ncm.usb0/dev_addr"
+        echo 02:00:00:00:66:01 >"$gadget/functions/ncm.usb0/host_addr"
         ln -s "$gadget/functions/ncm.usb0" "$gadget/configs/c.1/ncm.usb0"
-    # UCSI owns the data role for this attach. A wall charger can use the
-    # host role for MiPPS. Bind NCM when the peripheral UDC is present.
-    set -- /sys/class/udc/*
-    if [ ! -e "$1" ]; then
-        # A confirmed SDP/CDP is a data host. On this early-boot path it
-        # may need the peripheral role before DWC3 registers its UDC.
-        type=$(cat /sys/class/power_supply/qcom-battmgr-usb/usb_type 2>/dev/null || :)
-        case "$type" in
-            SDP|CDP|*'[SDP]'*|*'[CDP]'*)
-                for role in /sys/class/usb_role/*/role; do
-                    [ ! -w "$role" ] || echo device >"$role"
-                done ;;
-        esac
-        set -- /sys/class/udc/*
-        [ -e "$1" ] || exit 1
     fi
-    echo "${1##*/}" >"$gadget/UDC"
+    echo "$udc" >"$gadget/UDC"
 fi
 iface=$(cat "$gadget/functions/ncm.usb0/ifname")
 "$bb" ip address replace 192.168.66.2/24 dev "$iface"

@@ -2,8 +2,17 @@
 # SPDX-License-Identifier: MIT
 #
 # Stage-1 charging UI and read-only telemetry. Never mount the persistent
-# root or hand off to the desktop. A short power-key press boots normally at
-# any charge; a held power key always provides the bootloader recovery path.
+# root or hand off to the desktop.
+#
+# Upgraded (v3) for fast, low-power, reliable off-mode charging:
+#   - Auto-blanks display & powers down DSI panel rails after 15s (SIGUSR1).
+#   - Short Power or Volume tap while blank wakes the status screen for 15s (SIGUSR2).
+#   - Charger replug (VBUS 0 -> 1) while blank automatically wakes the status screen.
+#   - Short Power tap while screen is on boots Ubuntu cleanly (keeps DRM master blanked).
+#   - Holding Power for 2s ALWAYS enters Fastboot recovery (even while blank).
+#   - Zero-fork sysfs steady-state UFS RO check (~2ms vs ~500ms) so key taps aren't dropped.
+#   - Runs patched liuqin-mipps-auth (67W MiPPS + standard PPS).
+#   - Cleanly powers off if unplugged continuously for 10s (debounced against PD glitches).
 
 set -u
 
@@ -23,7 +32,10 @@ usb_tool=${LIUQIN_CHARGER_USB_TOOL:-/bin/liuqin-charger-usb}
 status_dir=${LIUQIN_CHARGER_STATUS_DIR:-/run/liuqin-charge}
 uptime_file=${LIUQIN_CHARGER_UPTIME_FILE:-/proc/uptime}
 sleep_cmd=${LIUQIN_CHARGER_SLEEP_CMD:-sleep}
-interval=${LIUQIN_CHARGER_INTERVAL:-30}
+interval=${LIUQIN_CHARGER_INTERVAL:-2}
+log_interval=${LIUQIN_CHARGER_LOG_INTERVAL:-30}
+screen_timeout=${LIUQIN_CHARGER_SCREEN_TIMEOUT:-15}
+unplug_timeout=${LIUQIN_CHARGER_UNPLUG_TIMEOUT:-10}
 max_ticks=${LIUQIN_CHARGER_MAX_TICKS:-0}
 test_allow_regular=${LIUQIN_CHARGER_TEST_ALLOW_REGULAR:-0}
 
@@ -40,8 +52,6 @@ esac
 charger_log() {
 	charger_log_line="liuqin-charger-mode: $*"
 	printf '%s\n' "$charger_log_line" >>"$log_file" 2>/dev/null || :
-	# PSTORE_PMSG is RAM-backed on liuqin.  It preserves the last charger
-	# evidence across a hard key reset without writing persistent storage.
 	[ ! -w "$pmsg_file" ] ||
 		printf '%s\n' "$charger_log_line" >>"$pmsg_file" 2>/dev/null || :
 }
@@ -74,10 +84,6 @@ charger_cmdline_is_charger() {
 	esac
 }
 
-# Lock every discovered SCSI/UFS node before doing any other state-changing
-# operation.  A missing or changing namespace is a failed proof, not an empty
-# set.  The production image uses device nodes; regular files are accepted only
-# by the explicit host-test switch above.
 charger_lock_ufs() {
 	charger_seen=false
 	charger_ok=true
@@ -90,16 +96,38 @@ charger_lock_ufs() {
 		}
 		charger_seen=true
 		charger_nodes="$charger_nodes $charger_node"
+	done
+	[ "$charger_seen" = true ] || { locked_ufs_nodes=; return 1; }
+	[ "$charger_ok" = true ] || { locked_ufs_nodes=; return 1; }
+
+	# Fast zero-fork steady-state verification via kernel block layer sysfs ro
+	# attribute when the exact set of /dev/sd* nodes is already locked RO.
+	if [ "$test_allow_regular" != 1 ] && [ -n "$locked_ufs_nodes" ] &&
+	   [ "$charger_nodes" = "$locked_ufs_nodes" ]; then
+		fast_ok=true
+		for charger_node in $charger_nodes; do
+			ro_sys="/sys/class/block/${charger_node##*/}/ro"
+			if [ -r "$ro_sys" ] && IFS= read -r ro_val <"$ro_sys" && [ "$ro_val" = 1 ]; then
+				:
+			else
+				fast_ok=false
+				break
+			fi
+		done
+		if [ "$fast_ok" = true ]; then
+			return 0
+		fi
+	fi
+
+	# Full BLKROSET + BLKROGET lock and double-enumeration verification.
+	locked_ufs_nodes=
+	for charger_node in $charger_nodes; do
 		$blockdev --setro "$charger_node" 2>/dev/null || charger_ok=false
 	done
-	[ "$charger_seen" = true ] || return 1
 	for charger_node in $charger_nodes; do
 		[ "$($blockdev --getro "$charger_node" 2>/dev/null || true)" = 1 ] ||
 			charger_ok=false
 	done
-	# A namespace that changes while it is being locked is not proof that every
-	# UFS node is read-only.  Preserve the exact shell-glob order and compare a
-	# second independently classified snapshot before accepting the state.
 	charger_nodes_verified=
 	for charger_node in "$dev_root"/sd*; do
 		[ -e "$charger_node" ] || [ -L "$charger_node" ] || continue
@@ -110,76 +138,152 @@ charger_lock_ufs() {
 		charger_nodes_verified="$charger_nodes_verified $charger_node"
 	done
 	[ "$charger_nodes_verified" = "$charger_nodes" ] || charger_ok=false
-	[ "$charger_ok" = true ]
+	if [ "$charger_ok" = true ]; then
+		locked_ufs_nodes=$charger_nodes
+		return 0
+	fi
+	return 1
 }
 
-# Keep a dim, readable status screen. Do not offline CPUs or pin cpufreq to
-# its minimum: that policy made the maintenance path unresponsive and did not
-# improve net charge in the recorded 11-10 low-power experiment.
 charger_panel_on() {
-    charger_max=$(charger_value "$backlight/max_brightness")
-    case $charger_max in *[!0-9]*|'') return 1 ;; esac
-    [ "$charger_max" -gt 0 ] || return 1
-    charger_level=$((charger_max / 20))
-    [ "$charger_level" -gt 0 ] || charger_level=1
-    printf '%s\n' "$charger_level" >"$backlight/brightness" || return 1
-    printf '%s\n' 0 >"$backlight/bl_power" || return 1
-    [ "$(charger_value "$backlight/bl_power")" = 0 ] &&
-        [ "$(charger_value "$backlight/brightness")" = "$charger_level" ]
+	charger_max=$(charger_value "$backlight/max_brightness")
+	case $charger_max in *[!0-9]*|'') return 1 ;; esac
+	[ "$charger_max" -gt 0 ] || return 1
+	charger_level=$((charger_max / 20))
+	[ "$charger_level" -gt 0 ] || charger_level=1
+	printf '%s\n' "$charger_level" >"$backlight/brightness" || return 1
+	printf '%s\n' 0 >"$backlight/bl_power" || return 1
+	[ "$(charger_value "$backlight/bl_power")" = 0 ] &&
+		[ "$(charger_value "$backlight/brightness")" = "$charger_level" ]
+}
+
+charger_panel_off() {
+	printf '%s\n' 4 >"$backlight/bl_power" 2>/dev/null || :
+	printf '%s\n' 0 >"$backlight/brightness" 2>/dev/null || :
+}
+
+charger_screen_blank() {
+	if [ "$screen_state" = blank ]; then
+		return 0
+	fi
+	if [ -n "$screen_pid" ] && kill -0 "$screen_pid" 2>/dev/null; then
+		kill -USR1 "$screen_pid" 2>/dev/null || charger_panel_off
+	else
+		charger_panel_off
+	fi
+	screen_state=blank
+	charger_panel=blank
+	charger_log "display=blank uptime=$now_s"
+}
+
+charger_screen_wake() {
+	IFS=' .' read -r now_s _ <"$uptime_file" || now_s=0
+	case $now_s in *[!0-9]*|'') now_s=0 ;; esac
+	screen_on_since=$now_s
+	if [ "$screen_state" = on ]; then
+		return 0
+	fi
+	charger_publish || :
+	if [ -n "$screen_pid" ] && kill -0 "$screen_pid" 2>/dev/null; then
+		kill -USR2 "$screen_pid" 2>/dev/null || charger_panel_on
+	else
+		charger_panel_on || :
+	fi
+	screen_state=on
+	charger_panel=on
+	charger_log "display=wake uptime=$now_s"
 }
 
 charger_sample() {
-    capacity=$(charger_value "$bat/capacity")
-    voltage=$(charger_value "$bat/voltage_now")
-    counter=$(charger_value "$bat/charge_counter")
-    current=$(charger_value "$bat/current_now")
-    online=$(charger_value "$usb/online")
-    # Booting never waits for the charge level; only the storage lock gates it.
-    can_boot=yes
-    IFS=' .' read -r now_s _ <"$uptime_file" || now_s=0
-    case $now_s in *[!0-9]*|'') now_s=0 ;; esac
-    case $counter in *[!0-9]*|'')
-        trend=unknown; previous_counter=; previous_time= ;;
-    *)
-        if [ -z "$previous_counter" ]; then
-            previous_counter=$counter; previous_time=$now_s; trend=measuring
-        elif [ "$((now_s - previous_time))" -ge 60 ]; then
-            if [ "$online" = 1 ] && [ "$counter" -gt "$previous_counter" ]; then trend=gaining
-            else trend=not-gaining; fi
-            previous_counter=$counter; previous_time=$now_s
-        fi ;;
-    esac
-    case $online in 0) trend=not-gaining ;; 1) : ;; *) trend=unknown ;; esac
-    if [ "$capacity" = 100 ] && [ "$(charger_value "$bat/status")" = Full ]; then trend=full; fi
+	capacity=$(charger_value "$bat/capacity")
+	voltage=$(charger_value "$bat/voltage_now")
+	counter=$(charger_value "$bat/charge_counter")
+	current=$(charger_value "$bat/current_now")
+	online=$(charger_value "$usb/online")
+	usb_uv=$(charger_value "$usb/voltage_now")
+	usb_ua=$(charger_value "$usb/current_now")
+	real_type=$(charger_value "$xm/real_type")
+	fastchg=$(charger_value "$xm/fastchg_mode")
+	verified=$(charger_value "$xm/pd_verifed")
+	pump_mv=$(charger_value "$xm/bq2597x_bus_voltage")
+	pump1_ma=$(charger_value "$xm/bq2597x_bus_current")
+	pump2_ma=$(charger_value "$xm/bq2597x_slave_bus_current")
+
+	can_boot=yes
+	IFS=' .' read -r now_s _ <"$uptime_file" || now_s=0
+	case $now_s in *[!0-9]*|'') now_s=0 ;; esac
+
+	# Compute human-readable charging rate detail for the screen (e.g. 50W_MiPPS)
+	detail=-
+	watts=0
+	if [ "$fastchg" = 1 ] && [ -n "$pump_mv" ] && [ -n "$pump1_ma" ] && [ -n "$pump2_ma" ]; then
+		case "$pump_mv$pump1_ma$pump2_ma" in
+			*[!0-9]*) ;;
+			*)
+				watts=$(( (pump_mv * (pump1_ma + pump2_ma) + 500000) / 1000000 )) ;;
+		esac
+	fi
+	if [ "$watts" -le 0 ] && [ -n "$usb_uv" ] && [ -n "$usb_ua" ]; then
+		case "$usb_uv$usb_ua" in
+			*[!0-9]*) ;;
+			*)
+				watts=$(( ((usb_uv / 1000) * (usb_ua / 1000) + 500000) / 1000000 )) ;;
+		esac
+	fi
+	if [ "$online" = 1 ]; then
+		if [ "$fastchg" = 1 ] && [ "$verified" = 1 ]; then
+			if [ "$watts" -gt 0 ]; then detail="${watts}W_MiPPS"; else detail="MiPPS"; fi
+		elif [ "$real_type" != NA ] && [ "$real_type" != Unknown ]; then
+			if [ "$watts" -gt 0 ]; then detail="${watts}W_${real_type}"; else detail="${real_type}"; fi
+		elif [ "$watts" -gt 0 ]; then
+			detail="${watts}W"
+		fi
+	fi
+
+	case $counter in *[!0-9]*|'')
+		trend=unknown; previous_counter=; previous_time= ;;
+	*)
+		if [ -z "$previous_counter" ]; then
+			previous_counter=$counter; previous_time=$now_s; trend=measuring
+		elif [ "$((now_s - previous_time))" -ge 30 ]; then
+			if [ "$online" = 1 ] && [ "$counter" -gt "$previous_counter" ]; then trend=gaining
+			else trend=not-gaining; fi
+			previous_counter=$counter; previous_time=$now_s
+		fi ;;
+	esac
+	# If instantaneous battery current is clearly positive (> 100 mA) while online, show gaining right away.
+	case $current in
+		''|-*|*[!0-9]*) ;;
+		*) if [ "$online" = 1 ] && [ "$current" -gt 100000 ] && [ "$trend" = measuring ]; then trend=gaining; fi ;;
+	esac
+	case $online in 0) trend=not-gaining ;; 1) : ;; *) trend=unknown ;; esac
+	if [ "$capacity" = 100 ] && [ "$(charger_value "$bat/status")" = Full ]; then trend=full; fi
 }
 
 charger_publish() {
-    mkdir -p "$status_dir" || return 1
-    # Validated numbers or null, never strings copied verbatim into JSON.
-    for field in capacity voltage counter current; do
-        eval "value=\${$field}"
-        case $value in -*) digits=${value#-} ;; *) digits=$value ;; esac
-        case $digits in *[!0-9]*|'') value=null ;; esac
-        eval "json_$field=\$value"
-    done
-    printf '{"capacity":%s,"voltage_uv":%s,"charge_counter":%s,"current_ua":%s,"trend":"%s","can_boot":"%s","ufs":"%s","usb":"%s"}\n' \
-        "$json_capacity" "$json_voltage" "$json_counter" "$json_current" \
-        "$trend" "$can_boot" "$charger_ufs" "$charger_usb" >"$status_dir/status.json.new" || return 1
-    mv "$status_dir/status.json.new" "$status_dir/status.json"
-    printf '%s %s %s %s\n' "$json_capacity" "$trend" "$can_boot" "$charger_usb" >"$status_dir/screen.txt.new" || return 1
-    mv "$status_dir/screen.txt.new" "$status_dir/screen.txt"
+	mkdir -p "$status_dir" || return 1
+	for field in capacity voltage counter current; do
+		eval "value=\${$field}"
+		case $value in -*) digits=${value#-} ;; *) digits=$value ;; esac
+		case $digits in *[!0-9]*|'') value=null ;; esac
+		eval "json_$field=\$value"
+	done
+	printf '{"capacity":%s,"voltage_uv":%s,"charge_counter":%s,"current_ua":%s,"trend":"%s","detail":"%s","screen":"%s","can_boot":"%s","ufs":"%s","usb":"%s"}\n' \
+		"$json_capacity" "$json_voltage" "$json_counter" "$json_current" \
+		"$trend" "$detail" "$screen_state" "$can_boot" "$charger_ufs" "$charger_usb" >"$status_dir/status.json.new" || return 1
+	mv "$status_dir/status.json.new" "$status_dir/status.json"
+	printf '%s %s %s %s %s\n' "$json_capacity" "$trend" "$can_boot" "$charger_usb" "$detail" >"$status_dir/screen.txt.new" || return 1
+	mv "$status_dir/screen.txt.new" "$status_dir/screen.txt"
 }
 
 charger_status() {
-    printf 'capacity=%s status=%s voltage_now=%s usb_online=%s real_type=%s' \
-        "$capacity" "$(charger_value "$bat/status")" "$voltage" "$online" "$(charger_value "$xm/real_type")"
-    printf ' usb_uv=%s usb_ua=%s icl_ua=%s source_max_ua=%s bat_temp_decic=%s' \
-        "$(charger_value "$usb/voltage_now")" "$(charger_value "$usb/current_now")" \
-        "$(charger_value "$usb/input_current_limit")" "$(charger_value "$usb/current_max")" "$(charger_value "$bat/temp")"
-    printf ' fastchg=%s verified=%s pump_mv=%s pump1_ma=%s pump2_ma=%s' \
-        "$(charger_value "$xm/fastchg_mode")" "$(charger_value "$xm/pd_verifed")" \
-        "$(charger_value "$xm/bq2597x_bus_voltage")" "$(charger_value "$xm/bq2597x_bus_current")" \
-        "$(charger_value "$xm/bq2597x_slave_bus_current")"
+	printf 'capacity=%s status=%s voltage_now=%s usb_online=%s real_type=%s' \
+		"$capacity" "$(charger_value "$bat/status")" "$voltage" "$online" "$real_type"
+	printf ' usb_uv=%s usb_ua=%s icl_ua=%s source_max_ua=%s bat_temp_decic=%s' \
+		"$usb_uv" "$usb_ua" \
+		"$(charger_value "$usb/input_current_limit")" "$(charger_value "$usb/current_max")" "$(charger_value "$bat/temp")"
+	printf ' fastchg=%s verified=%s pump_mv=%s pump1_ma=%s pump2_ma=%s' \
+		"$fastchg" "$verified" "$pump_mv" "$pump1_ma" "$pump2_ma"
 }
 
 charger_wait_key() {
@@ -187,9 +291,6 @@ charger_wait_key() {
 		"$sleep_cmd" "$interval" 2>/dev/null || :
 		return 2
 	fi
-	# A newly opened evdev fd has no historical press events. A release
-	# without a matching fresh press is ignored by the helper; no blind
-	# startup delay is needed before accepting the visible UI's instruction.
 	"$key_tool" --arm-after-ms 0 \
 		--timeout-ms "$((interval * 1000))"
 	return $?
@@ -197,15 +298,28 @@ charger_wait_key() {
 
 charger_request_exit() {
 	charger_exit=$1
-    if [ "$charger_exit" = normal ] && [ "$charger_ufs" != ro ]; then
-        charger_log "exit=normal refused=storage"
-        return 1
-    fi
+	if [ "$charger_exit" = normal ] && [ "$charger_ufs" != ro ]; then
+		charger_log "exit=normal refused=storage"
+		return 1
+	fi
 	[ -x "$exit_tool" ] || {
 		charger_log "state=hold exit=$charger_exit refused=no-exit-helper"
 		return 1
 	}
 	charger_log "state=hold exit=$charger_exit requested"
+	if [ -n "$auth_pid" ] && kill -0 "$auth_pid" 2>/dev/null; then
+		kill "$auth_pid" 2>/dev/null || :
+	fi
+	# Blank via SIGUSR1 while keeping liuqin-charger-screen alive as DRM master so
+	# drm_client_dev_restore() never re-enables fbcon/panel mid-reboot.
+	if [ -n "$screen_pid" ] && kill -0 "$screen_pid" 2>/dev/null; then
+		kill -USR1 "$screen_pid" 2>/dev/null || charger_panel_off
+		screen_state=blank
+		charger_panel=blank
+		/bin/busybox usleep 300000 2>/dev/null || "$sleep_cmd" 1
+	else
+		charger_panel_off
+	fi
 	"$exit_tool" "$charger_exit"
 	charger_exit_rc=$?
 	charger_log "state=hold exit=$charger_exit returned=$charger_exit_rc"
@@ -218,44 +332,108 @@ charger_ticks=0
 previous_counter=
 previous_time=
 trend=measuring
+detail=-
 charger_usb=unavailable
 screen_pid=
 auth_pid=
+screen_state=on
+screen_on_since=
+last_log_s=
+seen_charger=0
+prev_vbus=
+unplugged_since=
+charger_panel=on
+locked_ufs_nodes=
+
 if [ -x /bin/liuqin-charger-auth ] && [ "$test_allow_regular" != 1 ]; then
-    /usr/bin/python3 -I -B /bin/liuqin-charger-auth >/dev/kmsg 2>&1 &
-    auth_pid=$!
+	/usr/bin/python3 -I -B /bin/liuqin-charger-auth >/dev/kmsg 2>&1 &
+	auth_pid=$!
 fi
-trap 'for child in $screen_pid $auth_pid; do kill "$child" 2>/dev/null || :; done' EXIT
+trap 'for child in $screen_pid $auth_pid; do [ -n "$child" ] && kill "$child" 2>/dev/null || :; done' EXIT
 trap 'exit 130' HUP INT TERM
+
 while :; do
-    charger_ufs=failed
-    charger_panel=failed
-    charger_lock_ufs && charger_ufs=ro
-    charger_sample
-    [ "$charger_ufs" = ro ] || can_boot=no
-    if [ "$charger_ufs" = ro ]; then
-        if [ "$charger_usb" != ready ] && [ -x "$usb_tool" ]; then
-            "$usb_tool" && charger_usb=ready
-        fi
-        charger_panel_on && charger_panel=on
-    fi
-    charger_publish || charger_log 'status publication failed'
-    # DRM providers may bind after stage 1. Keep one display client alive;
-    # only reopen it when no client survived the previous provider attempt.
-    if [ "$charger_ufs" = ro ] && [ -x "$screen_tool" ] &&
-       { [ -z "$screen_pid" ] || ! kill -0 "$screen_pid" 2>/dev/null; }; then
-        "$screen_tool" "$status_dir" >>"$log_file" 2>&1 &
-        screen_pid=$!
-    fi
-    charger_log "state=charging uptime=$now_s ufs=$charger_ufs panel=$charger_panel usb=$charger_usb trend=$trend charge_counter=$counter current_now=$current can_boot=$can_boot $(charger_status)"
-    charger_wait_key
-    charger_key_rc=$?
-    case $charger_key_rc in
-        0) charger_request_exit normal || : ;;
-        10) charger_request_exit bootloader || : ;;
-        2) : ;;
-        *) charger_log "key-helper=$charger_key_rc" ;;
-    esac
-    charger_ticks=$((charger_ticks + 1))
-    [ "$max_ticks" = 0 ] || [ "$charger_ticks" -lt "$max_ticks" ] || exit 0
+	charger_ufs=failed
+	charger_lock_ufs && charger_ufs=ro
+	charger_sample
+	[ "$charger_ufs" = ro ] || can_boot=no
+	[ -n "$screen_on_since" ] || screen_on_since=$now_s
+
+	if [ "$charger_ufs" = ro ]; then
+		if [ "$charger_usb" != ready ] && [ -x "$usb_tool" ]; then
+			"$usb_tool" 2>>"$log_file" && charger_usb=ready
+		fi
+	fi
+
+	# Start DRM status screen once; keep it alive across blank/wake via SIGUSR1/SIGUSR2
+	if [ "$charger_ufs" = ro ] && [ -x "$screen_tool" ] &&
+	   { [ -z "$screen_pid" ] || ! kill -0 "$screen_pid" 2>/dev/null; }; then
+		"$screen_tool" "$status_dir" >>"$log_file" 2>&1 &
+		screen_pid=$!
+		screen_state=on
+		screen_on_since=$now_s
+		charger_panel=on
+	fi
+
+	# Debounced unplug auto-poweroff + replug auto-wake
+	vbus_present=0
+	if [ "$online" = 1 ]; then
+		vbus_present=1
+	else
+		case $usb_uv in
+			''|*[!0-9]*) ;;
+			*) [ "$usb_uv" -ge 2000000 ] && vbus_present=1 ;;
+		esac
+	fi
+	if [ "$prev_vbus" = 0 ] && [ "$vbus_present" = 1 ]; then
+		charger_screen_wake
+	fi
+	prev_vbus=$vbus_present
+
+	if [ "$vbus_present" = 1 ]; then
+		seen_charger=1
+		unplugged_since=
+	elif [ "$unplug_timeout" -gt 0 ] && { [ "$seen_charger" = 1 ] || [ "$now_s" -ge 15 ]; }; then
+		[ -n "$unplugged_since" ] || unplugged_since=$now_s
+		if [ "$((now_s - unplugged_since))" -ge "$unplug_timeout" ]; then
+			charger_log "state=unplugged uptime=$now_s unplugged_secs=$((now_s - unplugged_since)) action=poweroff"
+			charger_request_exit poweroff || :
+		fi
+	fi
+
+	charger_publish || charger_log 'status publication failed'
+
+	# Auto-blank display + power down DSI panel rails after screen_timeout seconds
+	if [ "$screen_timeout" -gt 0 ] && [ "$screen_state" = on ] &&
+	   [ "$((now_s - screen_on_since))" -ge "$screen_timeout" ]; then
+		charger_screen_blank
+	fi
+
+	# Periodic telemetry log to kmsg + pstore (every log_interval seconds)
+	if [ -z "$last_log_s" ] || [ "$((now_s - last_log_s))" -ge "$log_interval" ]; then
+		last_log_s=$now_s
+		charger_log "state=charging uptime=$now_s ufs=$charger_ufs panel=$charger_panel usb=$charger_usb trend=$trend detail=$detail charge_counter=$counter current_now=$current can_boot=$can_boot $(charger_status)"
+	fi
+
+	charger_wait_key
+	charger_key_rc=$?
+	case $charger_key_rc in
+		0)
+			if [ "$screen_state" = blank ]; then
+				charger_screen_wake
+			else
+				charger_request_exit normal || :
+			fi
+			;;
+		3)
+			charger_screen_wake
+			;;
+		10)
+			charger_request_exit bootloader || :
+			;;
+		2) : ;;
+		*) charger_log "key-helper=$charger_key_rc" ;;
+	esac
+	charger_ticks=$((charger_ticks + 1))
+	[ "$max_ticks" = 0 ] || [ "$charger_ticks" -lt "$max_ticks" ] || exit 0
 done

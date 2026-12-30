@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 /*
- * Classify one fresh PMIC KEY_POWER press/release sequence for charger mode.
+ * Classify one fresh PMIC KEY_POWER or volume-key sequence for charger mode.
  *
- * Exit 0: ordinary press, request normal boot.
- * Exit 10: hold for two seconds, request bootloader without waiting for release.
- * Exit 2: bounded wait elapsed or a bounce was ignored.
+ * Exit 0:  ordinary KEY_POWER press (50-1999ms) — wake screen if blank, or boot if awake.
+ * Exit 10: KEY_POWER held >= 2000ms — immediate bootloader/fastboot without waiting for release.
+ * Exit 3:  KEY_VOLUMEUP or KEY_VOLUMEDOWN press (>= 30ms) — wake/refresh status screen only.
+ * Exit 2:  bounded wait elapsed or a bounce was ignored.
  */
 #define _GNU_SOURCE
 
@@ -26,9 +27,15 @@
 #define BITS_PER_LONG (sizeof(unsigned long) * 8U)
 #define NBITS(x) (((x) + BITS_PER_LONG - 1U) / BITS_PER_LONG)
 #define ARM_AFTER_MS 3000
-#define NORMAL_MIN_MS 50
+/*
+ * pm8941-pwrkey.c already applies PMIC HW+SW debounce and synthesizes a 0 ms
+ * press+release pair when a quick real tap finishes before the debounced press
+ * IRQ arrives; allow held >= 0 ms so quick taps are never dropped.
+ */
+#define NORMAL_MIN_MS 0
 #define NORMAL_MAX_MS 1999
 #define BOOTLOADER_MIN_MS 2000
+#define VOL_MIN_MS 0
 
 static int held_action(bool pressed, int64_t pressed_at, int64_t now)
 {
@@ -49,7 +56,7 @@ static bool bit_set(const unsigned long *bits, unsigned int bit)
 	return bits[bit / BITS_PER_LONG] & (1UL << (bit % BITS_PER_LONG));
 }
 
-static bool has_power_key(int fd)
+static bool has_charger_key(int fd)
 {
 	unsigned long event_bits[NBITS(EV_MAX + 1)] = { 0 };
 	unsigned long key_bits[NBITS(KEY_MAX + 1)] = { 0 };
@@ -59,7 +66,9 @@ static bool has_power_key(int fd)
 		return false;
 	if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0)
 		return false;
-	return bit_set(key_bits, KEY_POWER);
+	return bit_set(key_bits, KEY_POWER) ||
+	       bit_set(key_bits, KEY_VOLUMEDOWN) ||
+	       bit_set(key_bits, KEY_VOLUMEUP);
 }
 
 static int add_real_events(struct pollfd *fds, int count)
@@ -82,7 +91,7 @@ static int add_real_events(struct pollfd *fds, int count)
 		fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0)
 			continue;
-		if (!has_power_key(fd)) {
+		if (!has_charger_key(fd)) {
 			close(fd);
 			continue;
 		}
@@ -95,6 +104,7 @@ static int add_real_events(struct pollfd *fds, int count)
 }
 
 static int classify_event(bool *armed, bool *pressed, int64_t *pressed_at,
+			  bool *vol_pressed, int64_t *vol_pressed_at,
 			  int64_t now, int64_t started, int64_t arm_after,
 			  const struct input_event *event)
 {
@@ -104,7 +114,30 @@ static int classify_event(bool *armed, bool *pressed, int64_t *pressed_at,
 		*armed = true;
 		fprintf(stderr, "liuqin-charger-power-key: armed\n");
 	}
-	if (event->type != EV_KEY || event->code != KEY_POWER)
+	if (event->type != EV_KEY)
+		return -1;
+
+	if (event->code == KEY_VOLUMEUP || event->code == KEY_VOLUMEDOWN) {
+		if (event->value == 1 && *armed) {
+			*vol_pressed = true;
+			*vol_pressed_at = now;
+			return -1;
+		}
+		if (event->value == 0 && *armed && *vol_pressed) {
+			held = now - *vol_pressed_at;
+			*vol_pressed = false;
+			if (held >= VOL_MIN_MS) {
+				fprintf(stderr, "liuqin-charger-power-key: wake-key %lldms\n",
+					(long long)held);
+				return 3;
+			}
+		} else if (event->value == 0) {
+			*vol_pressed = false;
+		}
+		return -1;
+	}
+
+	if (event->code != KEY_POWER)
 		return -1;
 	if (event->value == 1 && *armed) {
 		*pressed = true;
@@ -144,6 +177,8 @@ static int run_test_script(const char *path, int64_t arm_after, int64_t timeout)
 	bool armed = false;
 	bool pressed = false;
 	int64_t pressed_at = 0;
+	bool vol_pressed = false;
+	int64_t vol_pressed_at = 0;
 	int64_t started = 1000;
 
 	stream = fopen(path, "r");
@@ -155,8 +190,10 @@ static int run_test_script(const char *path, int64_t arm_after, int64_t timeout)
 		struct input_event event = { 0 };
 		int rc;
 
-		if (offset < last_offset || (offset > timeout && !pressed) ||
-		    (strcmp(action, "press") && strcmp(action, "release") && strcmp(action, "wait"))) {
+		if (offset < last_offset || (offset > timeout && !pressed && !vol_pressed) ||
+		    (strcmp(action, "press") && strcmp(action, "release") &&
+		     strcmp(action, "volpress") && strcmp(action, "volrelease") &&
+		     strcmp(action, "wait"))) {
 			fclose(stream);
 			return 64;
 		}
@@ -165,9 +202,15 @@ static int run_test_script(const char *path, int64_t arm_after, int64_t timeout)
 		if (rc >= 0) { fclose(stream); return rc; }
 		if (!strcmp(action, "wait")) continue;
 		event.type = EV_KEY;
-		event.code = KEY_POWER;
-		event.value = !strcmp(action, "press") ? 1 : 0;
+		if (!strcmp(action, "volpress") || !strcmp(action, "volrelease")) {
+			event.code = KEY_VOLUMEDOWN;
+			event.value = !strcmp(action, "volpress") ? 1 : 0;
+		} else {
+			event.code = KEY_POWER;
+			event.value = !strcmp(action, "press") ? 1 : 0;
+		}
 		rc = classify_event(&armed, &pressed, &pressed_at,
+				    &vol_pressed, &vol_pressed_at,
 				    started + offset, started, arm_after, &event);
 		if (rc >= 0) {
 			fclose(stream);
@@ -189,6 +232,8 @@ int main(int argc, char **argv)
 	bool armed = false;
 	bool pressed = false;
 	int64_t pressed_at = 0;
+	bool vol_pressed = false;
+	int64_t vol_pressed_at = 0;
 	int count = 0;
 	int i;
 
@@ -249,7 +294,7 @@ int main(int argc, char **argv)
 			return 1;
 		if (held_action(pressed, pressed_at, now) == 10)
 			return 10;
-		if (now - started >= timeout && !pressed)
+		if (now - started >= timeout && !pressed && !vol_pressed)
 			return 2;
 		if (!test_event && count == 0)
 			count = add_real_events(fds, count);
@@ -268,6 +313,7 @@ int main(int argc, char **argv)
 				continue;
 			while ((got = read(fds[i].fd, &event, sizeof(event))) == sizeof(event)) {
 				int result = classify_event(&armed, &pressed, &pressed_at,
+							    &vol_pressed, &vol_pressed_at,
 							    monotonic_ms(), started, arm_after, &event);
 				if (result >= 0)
 					return result;
