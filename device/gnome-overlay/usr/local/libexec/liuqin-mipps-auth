@@ -344,9 +344,14 @@ def current_charge_profile(root, pd_auth):
 def wait_charge_profile(root, pd_auth, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        profile = current_charge_profile(root, pd_auth)
-        if profile:
-            return profile
+        # After VDM VERIFIED (6), Xiaomi adapters that start in fixed PD
+        # re-advertise their high-power PPS APDOs via GET_SOURCE_CAP within
+        # ~0.3-1.0 s. Wait for PD_PPS before reading power_max so the reported
+        # wattage reflects the updated PPS contract instead of initial fixed PD.
+        if not pd_auth or current_string_value(root, "real_type") == "PD_PPS":
+            profile = current_charge_profile(root, pd_auth)
+            if profile:
+                return profile
         time.sleep(0.1)
     return current_charge_profile(root, pd_auth)
 
@@ -384,6 +389,8 @@ def notify_charge_profile(root, pd_auth, state_file, timeout=2.0):
     for bus in sorted(glob.glob("/run/user/[0-9]*/bus")):
         try:
             st = os.stat(bus)
+            if st.st_uid == 0:
+                continue
             notify_session_bus(bus, st.st_uid,
                                FAST_CHARGE_NOTIFICATION_TITLE, body)
             sent = True
@@ -626,6 +633,39 @@ def detect_adapter_id(root, timeout):
         except (FileNotFoundError, ValueError):
             pass
         time.sleep(0.05)
+    return None
+
+
+def recover_adapter_id_from_hmac(key_hex, challenge_hex, auth_hex):
+    """Recover a 16-bit USB PID adapter_id (0000XXXX) from a valid 128-bit
+    Xiaomi UVDM-5 HMAC-SHA256 reply when ADSP has not yet populated sysfs
+    adapter_id (e.g. Xiaomi 90W adapters that decline DR_Swap).
+
+    Because the match requires an exact 128-bit HMAC-SHA256 under KEYS[seed],
+    the false-positive rate against any non-Xiaomi source is 2^-112 (~10^-34).
+    """
+    auth_clean = (auth_hex or "").strip().lower()[:32]
+    if len(auth_clean) != 32 or auth_clean == "0" * 32:
+        return None
+    try:
+        target = bytes.fromhex(auth_clean)
+        key = bytes.fromhex(key_hex)
+        challenge = bytes.fromhex(challenge_hex)
+    except ValueError:
+        return None
+
+    block = key.ljust(64, b"\x00")
+    ipad = bytes(b ^ 0x36 for b in block)
+    opad = bytes(b ^ 0x5c for b in block)
+    h_in_base = hashlib.sha256(ipad + challenge + b"\x00\x00")
+    h_out_base = hashlib.sha256(opad)
+    for pid in range(1, 0x10000):
+        hi = h_in_base.copy()
+        hi.update(pid.to_bytes(2, "big"))
+        ho = h_out_base.copy()
+        ho.update(hi.digest())
+        if ho.digest()[:16] == target:
+            return f"{pid:08x}"
     return None
 
 
@@ -899,7 +939,15 @@ def authenticate(root, args, last_attempt):
                  settle=ANDROID_CMD_SETTLE[4])
         _, auth = send_vdm(root, 5, challenge, timeout=args.timeout,
                            settle=ANDROID_CMD_SETTLE[5])
-        adapter_id = detect_adapter_id(root, args.timeout)
+        auth_has_hex = len(auth.strip()) >= 32 and auth.strip().lower()[:32] != "0" * 32
+        adapter_id = detect_adapter_id(root, min(args.timeout, 0.6) if auth_has_hex else args.timeout)
+        if not adapter_id and auth_has_hex:
+            recovered = recover_adapter_id_from_hmac(KEYS[seed_index], challenge, auth)
+            if recovered:
+                adapter_id = recovered
+                print(f"adapter_id_source=hmac_recovered")
+            else:
+                adapter_id = detect_adapter_id(root, max(0.0, args.timeout - 0.6))
     except (UnsupportedChargerError, OSError) as e:
         print(f"warning: adapter authentication unavailable: {e}",
               file=sys.stderr)
