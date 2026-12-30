@@ -448,3 +448,30 @@ with tempfile.TemporaryDirectory() as directory:
         profiles = [auth.current_charge_profile(str(fixture.root), pd_auth) for pd_auth in (True, False)]
     check('a high charge still records the negotiated fast-charge profile',
           profiles == [('MiPPS', 67), ('PPS', 67)], profiles)
+
+with tempfile.TemporaryDirectory() as directory:
+    fixture = Fixture(directory)
+    writes = []
+    def spy_write(root, name, value):
+        writes.append((name, value))
+        return original_write_node(root, name, value)
+    auth.write_node = spy_write
+    auth.clear_verdict(str(fixture.root))
+    check('clear_verdict skips redundant write when pd_verifed is already 0',
+          not writes, writes)
+    fixture.set('pd_verifed', '1')
+    auth.clear_verdict(str(fixture.root))
+    check('clear_verdict clears pd_verifed once when it is 1',
+          writes == [('pd_verifed', '0')] and (fixture.root / 'pd_verifed').read_text().strip() == '0',
+          writes)
+    writes.clear()
+    (fixture.root / 'pd_verifed').write_text('1\n')
+    def unreadable_read(root, name):
+        if name == 'pd_verifed':
+            raise OSError('unreadable')
+        return original_read_node(root, name)
+    auth.read_node = unreadable_read
+    auth.clear_verdict(str(fixture.root))
+    auth.read_node = original_read_node
+    check('clear_verdict still writes 0 when pd_verifed cannot be read',
+          writes == [('pd_verifed', '0')], writes)

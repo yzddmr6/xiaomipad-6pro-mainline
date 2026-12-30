@@ -502,7 +502,12 @@ def require_current_attach():
 
 
 def clear_verdict(root):
-    write_node_if_present(root, "pd_verifed", "0")
+    try:
+        clear = read_node(root, "pd_verifed") == "0"
+    except OSError:
+        clear = False
+    if not clear:
+        write_node_if_present(root, "pd_verifed", "0")
     write_state_file(VERIFIED_STATE_FILE, "none")
 
 
