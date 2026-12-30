@@ -272,7 +272,7 @@ EOF
 		-ffile-prefix-map="$project_root"=. \
 		-ffile-prefix-map="$root"=/build/liuqin-device-support \
 		-Wl,-z,relro,-z,now -Wl,--build-id=sha1 \
-		"$power_keyd_source" -o "$root/usr/local/libexec/liuqin-power-keyd"
+		"$power_keyd_source" -lsystemd -o "$root/usr/local/libexec/liuqin-power-keyd"
 	chmod 0755 "$root/usr/local/libexec/liuqin-power-keyd"
 	LC_ALL=C SOURCE_DATE_EPOCH=0 "$power_key_cc" \
 		-std=c11 -O2 -pipe -static -Wall -Wextra -Werror -Wformat=2 \
