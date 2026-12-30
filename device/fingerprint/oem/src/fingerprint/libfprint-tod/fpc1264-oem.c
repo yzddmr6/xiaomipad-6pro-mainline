@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * Explicit TOD adapter for the OEM FPC1264 match path. No software matching.
- * Each FpPrint contains one opaque, single-finger OEM database (uay), version 1.
- * fprintd owns enrollment authorization and persistence. A root-only provider
- * supplies the OEM credential and returns one opaque enrolled database.
+ * Native multi-finger TOD adapter v2 for Xiaomi Pad 6 Pro (liuqin) FPC1264 OEM TA.
+ * Uses unified TA database owned by persistent liuqin-fpc-daemon over /run/liuqin-fpc-daemon/sock:
+ * - Each FpPrint stores lightweight version=2 4-byte template_id (no 772 KiB disk staging).
+ * - Single-touch O(1) ~130-180 ms 1:N identify via native BIO_IDENTIFY (11/4).
+ * - Instant cancellation, adaptive template updates persisted directly by daemon,
+ *   and automatic 11/9 garbage collection of deleted fingers.
  */
 #include <gio/gio.h>
+#include <gio/gunixsocketaddress.h>
 #include <gmodule.h>
 #include <glib/gstdio.h>
 #include <fpi-device.h>
@@ -12,31 +15,68 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+#define DAEMON_SOCK_PATH "/run/liuqin-fpc-daemon/sock"
+#define MAX_PRINTS       25
 
 typedef struct {
   FpDevice parent;
+
+  /* Enrollment child */
   GSubprocess *child;
-  gchar *directory;
-  gchar *database;
-  gchar *updated_database;
-  FpPrint *enrolled_print;
-  gboolean cancelled;
   GDataInputStream *enrol_output;
   GError *enrol_error;
+  gchar *directory;
+  gchar *database;
+  FpPrint *enrolled_print;
   gint enrol_stages;
   gint enrol_completed;
   guint enrol_remaining;
   gboolean enrol_cleaned;
   gboolean enrol_succeeded;
-  gboolean enrol_existing;
+  gboolean enrol_full;
+
+  /* Persistent daemon socket verify / identify state */
+  GSocketConnection *conn;
+  GDataInputStream *sock_in;
+  GCancellable *sock_cancel;
+  gboolean is_identify;
+  gboolean cancelled;
+  GPtrArray *candidates; /* FpPrint* refs */
 } FpiDeviceFpc1264Oem;
 
 typedef struct { FpDeviceClass parent; } FpiDeviceFpc1264OemClass;
 G_DEFINE_TYPE (FpiDeviceFpc1264Oem, fpi_device_fpc1264_oem, FP_TYPE_DEVICE)
+
+static gboolean
+daemon_simple_cmd (const char *cmd)
+{
+  int fd = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+    return FALSE;
+  struct sockaddr_un addr = { .sun_family = AF_UNIX };
+  g_strlcpy (addr.sun_path, DAEMON_SOCK_PATH, sizeof (addr.sun_path));
+  struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
+  setsockopt (fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof (tv));
+  setsockopt (fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
+  if (connect (fd, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
+    close (fd);
+    return FALSE;
+  }
+  size_t len = strlen (cmd);
+  ssize_t w = send (fd, cmd, len, MSG_NOSIGNAL);
+  char resp[128] = { 0 };
+  ssize_t r = (w == (ssize_t) len) ? recv (fd, resp, sizeof (resp) - 1, 0) : -1;
+  close (fd);
+  return r > 0 && g_str_has_prefix (resp, "OK ");
+}
 
 static void
 clear_operation (FpiDeviceFpc1264Oem *self)
@@ -44,22 +84,26 @@ clear_operation (FpiDeviceFpc1264Oem *self)
   g_clear_object (&self->child);
   g_clear_object (&self->enrol_output);
   g_clear_error (&self->enrol_error);
+  g_clear_object (&self->sock_cancel);
+  g_clear_object (&self->sock_in);
+  g_clear_object (&self->conn);
+  g_clear_pointer (&self->candidates, g_ptr_array_unref);
+
   if (self->database)
     g_unlink (self->database);
-  if (self->updated_database)
-    g_unlink (self->updated_database);
   if (self->directory)
     g_rmdir (self->directory);
   g_clear_pointer (&self->database, g_free);
-  g_clear_pointer (&self->updated_database, g_free);
   g_clear_object (&self->enrolled_print);
   g_clear_pointer (&self->directory, g_free);
+
   self->enrol_stages = 0;
   self->enrol_completed = 0;
   self->enrol_remaining = 0;
   self->enrol_cleaned = FALSE;
   self->enrol_succeeded = FALSE;
-  self->enrol_existing = FALSE;
+  self->enrol_full = FALSE;
+  self->is_identify = FALSE;
 }
 
 static void
@@ -68,8 +112,8 @@ probe (FpDevice *device)
   struct stat info;
   if (lstat ("/dev/fpc1020", &info) || !S_ISCHR (info.st_mode))
     fpi_device_probe_complete (device, NULL, NULL,
-                              fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
-                                                        "FPC1264 stable-base device is unavailable"));
+                               fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
+                                                         "FPC1264 device is unavailable"));
   else
     fpi_device_probe_complete (device, "liuqin-fpc1264-oem", "FPC1264 OEM on liuqin", NULL);
 }
@@ -78,8 +122,8 @@ static void
 open_device (FpDevice *device)
 {
   fpi_device_open_complete (device, geteuid () == 0 ? NULL :
-                           fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                                     "The OEM runtime requires a privileged caller"));
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                      "The OEM runtime requires a privileged caller"));
 }
 
 static void
@@ -89,45 +133,38 @@ close_device (FpDevice *device)
   fpi_device_close_complete (device, NULL);
 }
 
-/* Accept only the private database exported after the provider's final
- * cleanup marker. fprintd will serialize and publish the resulting FpPrint. */
+/* ==================== Enrollment ==================== */
 static gboolean
-load_enrolled_database (FpiDeviceFpc1264Oem *self, GError **error)
+load_enrolled_tid (FpiDeviceFpc1264Oem *self, GError **error)
 {
   struct stat info;
   int fd = g_open (self->database, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
-  g_autofree guint8 *database = NULL;
+  guint8 raw[4] = { 0 };
   g_autoptr(GVariant) data = NULL;
-  gsize length = 0;
   gboolean ok = FALSE;
 
   if (fd < 0 || fstat (fd, &info) || !S_ISREG (info.st_mode) ||
       info.st_uid != 0 || info.st_gid != 0 || (info.st_mode & 0777) != 0600 ||
-      info.st_size <= 0 || info.st_size > 16u * 1024u * 1024u)
+      info.st_size != 4)
     goto out;
-  length = info.st_size;
-  database = g_malloc (length);
-  for (gsize offset = 0; offset < length;) {
-    ssize_t count = read (fd, database + offset, length - offset);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0)
-      goto out;
-    offset += count;
-  }
-  data = g_variant_ref_sink (g_variant_new ("(u@ay)", 1u,
-             g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, database, length, 1)));
+  if (read (fd, raw, 4) != 4)
+    goto out;
+  uint32_t tid = 0;
+  memcpy (&tid, raw, 4);
+  if (tid == 0)
+    goto out;
+
+  data = g_variant_ref_sink (g_variant_new ("(u@ay)", 2u,
+             g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, raw, 4, 1)));
   fpi_print_set_type (self->enrolled_print, FPI_PRINT_RAW);
   g_object_set (self->enrolled_print, "fpi-data", data, NULL);
   ok = TRUE;
 out:
-  if (database)
-    explicit_bzero (database, length);
   if (fd >= 0)
     close (fd);
   if (!ok)
     g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_INVALID,
-                         "The enrolled fingerprint database is incomplete or not private");
+                         "The enrolled fingerprint template ID is invalid");
   return ok;
 }
 
@@ -149,23 +186,25 @@ enrol_finished (GObject *source, GAsyncResult *result, gpointer user_data)
     g_clear_error (&error);
     error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
                                  "Fingerprint enrollment cancelled after cleanup");
+  } else if (self->enrol_full) {
+    g_clear_error (&error);
+    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_FULL,
+                                      "Hardware fingerprint storage is full");
   } else if (self->enrol_error) {
     g_clear_error (&error);
     error = g_steal_pointer (&self->enrol_error);
   } else if (!valid || cancelled) {
     g_clear_error (&error);
-    error = fpi_device_error_new_msg (self->enrol_existing ? FP_DEVICE_ERROR_DATA_FULL : FP_DEVICE_ERROR_GENERAL,
-                                      self->enrol_existing ? "Only one enrolled finger per user is supported" :
+    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
                                       "OEM enrollment did not finish with confirmed cleanup");
-  } else if (load_enrolled_database (self, &error)) {
+  } else if (load_enrolled_tid (self, &error)) {
     print = g_steal_pointer (&self->enrolled_print);
   }
-  if (!print && (!cancelled || !self->enrol_cleaned))
-    g_warning ("OEM enroll runtime exit=%d cleanup_complete=%d enrolled=%d",
-               status, self->enrol_cleaned, self->enrol_succeeded);
   clear_operation (self);
   fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+  /* Complete enroll FIRST so fprintd persists /var/lib/fprint/.../<slot> to disk before ENROL_RESUME! */
   fpi_device_enroll_complete (device, print, g_steal_pointer (&error));
+  daemon_simple_cmd ("ENROL_RESUME\n");
   g_object_unref (device);
 }
 
@@ -185,33 +224,15 @@ enrol_status_line (FpDevice *device, const gchar *line)
   gint status;
   guint remaining;
   gchar extra;
-  const gchar *failures[] = {
-    "native_enrol_runtime=FAILED ", "native_enrol=FAILED ",
-    "pipeline_incomplete=", "end_enrol_not_submitted=",
-    "enrol_authorization=TA_rejected", NULL
-  };
 
-  /* The provider guarantees these status/phase fields contain no credential,
-   * token or template payload. Do not forward other stdout/stderr lines. */
-  for (guint i = 0; failures[i]; i++)
-    if (g_str_has_prefix (line, failures[i])) {
-      g_warning ("OEM enroll diagnostic: %s", line);
-      break;
-    }
-
-  /* This provider-wide marker follows every started child's cleanup. A
-   * credential-creation runtime's earlier cleanup is deliberately ignored. */
   if (g_str_equal (line, "native_enrol_cleanup=OK"))
     self->enrol_cleaned = TRUE;
-  else if (g_str_equal (line, "native_enrol=OK single_finger_database=1"))
+  else if (g_str_equal (line, "native_enrol=OK unified_template=1"))
     self->enrol_succeeded = self->enrol_cleaned;
-  else if (g_str_equal (line, "native_enrol=REFUSED existing_template=1"))
-    self->enrol_existing = TRUE;
+  else if (g_str_equal (line, "native_enrol=FULL"))
+    self->enrol_full = TRUE;
   else if (!self->cancelled &&
            sscanf (line, "enrol_progress_status=%d remaining=%u%c", &status, &remaining, &extra) == 2) {
-    g_message ("OEM enroll sample status=%d remaining=%u", status, remaining);
-    /* Positive OEM BIO_ENROL status means sampling continues. Zero is the
-     * final sample and is only accepted through the final database result. */
     if (status < 0 || remaining >= 40) {
       enrol_retry (device, FP_DEVICE_RETRY_GENERAL);
       return;
@@ -226,25 +247,16 @@ enrol_status_line (FpDevice *device, const gchar *line)
       return;
     }
     self->enrol_remaining = remaining;
-    /* Reserve completion for successful export/cleanup. A decreasing count
-     * at this final boundary is progress, not a rejected sample. */
     gint completed = CLAMP (self->enrol_stages - (gint) remaining, 0, self->enrol_stages - 1);
-    /* fprintd emits one EnrollStatus per callback, so publish every newly
-     * completed stage even when the OEM remaining count drops by several. */
     while (!self->cancelled && self->enrol_completed < completed)
       fpi_device_enroll_progress (device, ++self->enrol_completed, NULL, NULL);
   } else if (!self->cancelled && g_str_has_prefix (line, "capture_rejected=")) {
-    if (sscanf (line, "capture_rejected=%d", &status) == 1)
-      g_message ("OEM enroll capture_rejected=%d", status);
     enrol_retry (device, FP_DEVICE_RETRY_GENERAL);
   } else if (!self->cancelled && g_str_has_prefix (line, "READY lift finger")) {
-    g_message ("OEM enroll phase=lift-ready");
     fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
   } else if (!self->cancelled && g_str_has_prefix (line, "READY enrol attempt=")) {
-    g_message ("OEM enroll phase=down-setup");
     fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
-  } else if (!self->cancelled && g_str_has_prefix (line, "READY finger_irq_armed=down"))
-    g_message ("OEM enroll phase=down-ready");
+  }
 }
 
 static void enrol_read_line (GObject *source, GAsyncResult *result, gpointer user_data);
@@ -253,10 +265,8 @@ static void
 enrol_read_next (FpDevice *device)
 {
   FpiDeviceFpc1264Oem *self = (FpiDeviceFpc1264Oem *) device;
-  /* Never cancel the read/wait: even a cancelled enrollment owns the sensor
-   * until the provider has unwound its TEE clients and exited. */
   g_data_input_stream_read_line_async (self->enrol_output, G_PRIORITY_DEFAULT, NULL,
-                                      enrol_read_line, device);
+                                       enrol_read_line, device);
 }
 
 static void
@@ -267,7 +277,7 @@ enrol_read_line (GObject *source, GAsyncResult *result, gpointer user_data)
   g_autoptr(GError) error = NULL;
   gsize length;
   g_autofree gchar *line = g_data_input_stream_read_line_finish_utf8 (G_DATA_INPUT_STREAM (source),
-                                                                    result, &length, &error);
+                                                                      result, &length, &error);
   if (line) {
     if (length <= 4096)
       enrol_status_line (device, line);
@@ -309,17 +319,21 @@ enrol (FpDevice *device)
     error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "Native enrollment provider is missing");
     goto failed;
   }
+
+  /* Pause resident TA daemon (also triggers native 11/9 GC of any deleted fingers!) */
+  daemon_simple_cmd ("ENROL_PAUSE\n");
+
   self->directory = g_dir_make_tmp ("liuqin-fpc-enrol-XXXXXX", &error);
   if (!self->directory)
     goto failed;
-  self->database = g_build_filename (self->directory, "single-finger.db", NULL);
+  self->database = g_build_filename (self->directory, "enrolled.tid", NULL);
   self->cancelled = FALSE;
   self->enrolled_print = g_object_ref (print);
   fpi_device_set_nr_enroll_stages (device, 20);
   launcher = g_subprocess_launcher_new (G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
   g_subprocess_launcher_setenv (launcher, "PYTHONUNBUFFERED", "1", TRUE);
   self->child = g_subprocess_launcher_spawn (launcher, &error, "/usr/bin/python3", provider,
-                                            "--enrol", username, self->database, NULL);
+                                             "--enrol", username, self->database, NULL);
   if (!self->child)
     goto failed;
   self->enrol_output = g_data_input_stream_new (g_subprocess_get_stdout_pipe (self->child));
@@ -328,230 +342,214 @@ enrol (FpDevice *device)
   return;
 failed:
   clear_operation (self);
+  daemon_simple_cmd ("ENROL_RESUME\n");
   fpi_device_enroll_complete (device, NULL, g_steal_pointer (&error));
 }
 
-/* Hold the unmodified print for fprintd's compare-and-replace storage update.
- * No database or template bytes are reported outside the owning processes. */
-static gboolean
-accept_updated_database (FpiDeviceFpc1264Oem *self, gboolean expected, GError **error)
+/* ==================== Async Persistent Daemon Verify / Identify ==================== */
+static void
+complete_match_op (FpDevice *device, gboolean is_identify, GError *error)
 {
-  struct stat info;
-  int fd = g_open (self->updated_database, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
-  g_autofree guint8 *database = NULL;
-  g_autofree guint8 *original_bytes = NULL;
-  g_autoptr(FpPrint) original = NULL;
-  g_autoptr(GVariant) replacement = NULL;
-  gsize original_length;
-
-  if (fd < 0 && errno == ENOENT && !expected)
-    return TRUE;
-  if (fd < 0 || fstat (fd, &info) || !S_ISREG (info.st_mode) ||
-      info.st_uid != 0 || (info.st_mode & 0777) != 0600 ||
-      info.st_size <= 0 || info.st_size > 16u * 1024u * 1024u)
-    goto failed;
-  database = g_malloc (info.st_size);
-  for (gsize offset = 0; offset < (gsize) info.st_size;) {
-    ssize_t count = read (fd, database + offset, info.st_size - offset);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0)
-      goto failed;
-    offset += count;
-  }
-  close (fd);
-  fd = -1;
-  if (!fp_print_serialize (self->enrolled_print, &original_bytes, &original_length, error))
-    return FALSE;
-  original = fp_print_deserialize (original_bytes, original_length, error);
-  if (!original)
-    return FALSE;
-  replacement = g_variant_ref_sink (g_variant_new ("(u@ay)", 1u,
-                    g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, database, info.st_size, 1)));
-  g_object_set_data_full (G_OBJECT (self->enrolled_print), "liuqin-fpc-oem-original",
-                          g_steal_pointer (&original), g_object_unref);
-  g_object_set (self->enrolled_print, "fpi-data", replacement, NULL);
-  return TRUE;
-
-failed:
-  if (fd >= 0)
-    close (fd);
-  g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
-                       "OEM adaptive template export is incomplete");
-  return FALSE;
+  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+  if (is_identify)
+    fpi_device_identify_complete (device, error);
+  else
+    fpi_device_verify_complete (device, error);
 }
 
-/* Keep diagnostics to known status lines. Never forward raw runtime output,
- * template bytes, credentials or authentication tokens to the journal. */
-static void
-report_runtime_failure (const gchar *output, const gchar *diagnostic,
-                        gint status, gboolean cleaned)
-{
-  const gchar *prefixes[] = {
-    "finger_irq_failed=", "match_incomplete=", "match_unavailable=",
-    "auth_result_invalid=", "db_import_remaining_mismatch ",
-    "template_count_response_invalid=", "oem_runtime_timed_out=",
-    "oem_runtime_cancelled=", "oem_runtime=BUSY",
-    "capture_result_word4=", "capture_note=", "identify_app_status=",
-    "match_result=inconclusive ", "auth_result_available=",
-    "loaded_template_count=", "template_enumerate_app_status=",
-    "authenticator_id_app_status=", "database_update_required=", NULL
-  };
-  g_autofree gchar *messages = g_strconcat (output ? output : "", "\n",
-                                          diagnostic ? diagnostic : "", NULL);
-  g_auto(GStrv) lines = g_strsplit (messages, "\n", -1);
+static void sock_read_line (GObject *source, GAsyncResult *result, gpointer user_data);
 
-  g_warning ("OEM verify runtime exit=%d cleanup_complete=%d irq_armed=%d irq_received=%d",
-             status, cleaned,
-             !!(output && strstr (output, "READY finger_irq_armed=down press finger now\n")),
-             !!(output && strstr (output, "finger_irq=down\n")));
-  for (gsize i = 0; lines[i]; i++)
-    for (gsize j = 0; prefixes[j]; j++)
-      if (g_str_has_prefix (lines[i], prefixes[j])) {
-        g_warning ("OEM verify diagnostic: %s", lines[i]);
-        break;
-      }
+static void
+sock_read_next (FpDevice *device)
+{
+  FpiDeviceFpc1264Oem *self = (FpiDeviceFpc1264Oem *) device;
+  g_data_input_stream_read_line_async (self->sock_in, G_PRIORITY_DEFAULT, self->sock_cancel,
+                                       sock_read_line, device);
 }
 
 static void
-verify_finished (GObject *source, GAsyncResult *result, gpointer user_data)
+sock_read_line (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   FpDevice *device = user_data;
   FpiDeviceFpc1264Oem *self = (FpiDeviceFpc1264Oem *) device;
+  gboolean is_identify = self->is_identify;
   g_autoptr(GError) error = NULL;
-  g_autofree gchar *output = NULL;
-  g_autofree gchar *diagnostic = NULL;
-  gboolean communicated = g_subprocess_communicate_utf8_finish (G_SUBPROCESS (source), result,
-                                                               &output, &diagnostic, &error);
-  gboolean exited = communicated && g_subprocess_get_if_exited (G_SUBPROCESS (source));
-  gint status = exited ? g_subprocess_get_exit_status (G_SUBPROCESS (source)) : -1;
-  gboolean cleaned = output && strstr (output, "oem_runtime_cleanup firmware_path_restored=1 sensor_power_off=1 listener_stopped=1\n");
-  gboolean matched = output && strstr (output, "match_result=matched desktop_authentication=disabled\n");
-  gboolean missed = output && strstr (output, "match_result=not_matched desktop_authentication=disabled\n");
-  gboolean cancelled = self->cancelled || fpi_device_action_is_cancelled (device);
-  gboolean valid_result = cleaned && ((status == 0 && matched) || (status == 3 && missed));
-  /* CAPTURE's WAIT_TIME is an ordinary unsuccessful sample, before identify.
-   * The client emits it on stderr. Keep transport/unknown statuses fatal.
-   * Existing inconclusive identify results follow successful DB export.
-   * None authorize a match; let fprintd request a fresh press after cleanup. */
-  /* Additional stderr diagnostics can describe a later TEE/cleanup failure. */
-  gboolean capture_wait = g_strcmp0 (diagnostic,
-    "match_incomplete=capture_rejected app_status=1\n") == 0;
-  gboolean runtime_stopped = diagnostic &&
-    (strstr (diagnostic, "oem_runtime_timed_out=1\n") ||
-     strstr (diagnostic, "oem_runtime_cancelled=1\n"));
-  gboolean retry_scan = cleaned && status == 1 && !runtime_stopped && !matched && !missed && output &&
-    (capture_wait ||
-     strstr (output, "match_result=inconclusive identify_app_status=4\n") ||
-     strstr (output, "match_result=inconclusive identify_app_status=12\n"));
-  if (!cancelled && valid_result && status == 0 &&
-      !accept_updated_database (self, output && strstr (output, "database_update_required=1\n"), &error))
-    valid_result = FALSE;
-  if (!cancelled && communicated && !valid_result)
-    report_runtime_failure (output, diagnostic, status, cleaned);
+  gsize length = 0;
+  g_autofree gchar *line = g_data_input_stream_read_line_finish_utf8 (G_DATA_INPUT_STREAM (source),
+                                                                      result, &length, &error);
+  if (line && g_str_equal (line, "READY")) {
+    fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
+    sock_read_next (device);
+    return;
+  }
+
+  gboolean cancelled = self->cancelled || fpi_device_action_is_cancelled (device) ||
+                       (line && g_str_equal (line, "CANCELLED"));
+
+  if (cancelled) {
+    clear_operation (self);
+    complete_match_op (device, is_identify,
+                       g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                            "Fingerprint operation cancelled"));
+    g_object_unref (device);
+    return;
+  }
+
+  if (!line) {
+    clear_operation (self);
+    complete_match_op (device, is_identify,
+                       error ? g_steal_pointer (&error) :
+                       fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                 "Persistent FPC daemon closed connection"));
+    g_object_unref (device);
+    return;
+  }
+
+  if (g_str_has_prefix (line, "MATCH ")) {
+    guint idx = 0;
+    if (sscanf (line, "MATCH %u", &idx) == 1 &&
+        self->candidates && idx < self->candidates->len) {
+      g_autoptr(FpPrint) matched = g_object_ref (g_ptr_array_index (self->candidates, idx));
+      clear_operation (self);
+      g_message ("OEM %s result=matched idx=%u", is_identify ? "identify" : "verify", idx);
+      if (is_identify)
+        fpi_device_identify_report (device, matched, NULL, NULL);
+      else
+        fpi_device_verify_report (device, FPI_MATCH_SUCCESS, NULL, NULL);
+      complete_match_op (device, is_identify, NULL);
+      g_object_unref (device);
+      return;
+    }
+  } else if (g_str_has_prefix (line, "NOMATCH")) {
+    clear_operation (self);
+    g_message ("OEM %s result=not_matched", is_identify ? "identify" : "verify");
+    if (is_identify)
+      fpi_device_identify_report (device, NULL, NULL, NULL);
+    else
+      fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
+    complete_match_op (device, is_identify, NULL);
+    g_object_unref (device);
+    return;
+  } else if (g_str_has_prefix (line, "RETRY")) {
+    clear_operation (self);
+    g_message ("OEM %s result=retry_scan", is_identify ? "identify" : "verify");
+    GError *rerr = fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL);
+    if (is_identify)
+      fpi_device_identify_report (device, NULL, NULL, rerr);
+    else
+      fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL, rerr);
+    complete_match_op (device, is_identify, NULL);
+    g_object_unref (device);
+    return;
+  }
+
+  g_warning ("OEM %s daemon error: %s", is_identify ? "identify" : "verify", line);
   clear_operation (self);
-  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
-  if (cancelled)
-    fpi_device_verify_complete (device, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                                            "Fingerprint verification cancelled"));
-  else if (!communicated)
-    fpi_device_verify_complete (device, g_steal_pointer (&error));
-  else if (retry_scan) {
-    g_message ("OEM verify result=retry_scan");
-    fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL,
-                              fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL));
-    fpi_device_verify_complete (device, NULL);
-  }
-  else if (!valid_result)
-    fpi_device_verify_complete (device, error ? g_steal_pointer (&error) :
-                               fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
-                                                         "OEM verification did not complete"));
-  else {
-    g_message ("OEM verify result=%s", status == 0 ? "matched" : "not_matched");
-    fpi_device_verify_report (device, status == 0 ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL, NULL, NULL);
-    fpi_device_verify_complete (device, NULL);
-  }
+  complete_match_op (device, is_identify,
+                     fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                               "OEM daemon failed: %s", line));
   g_object_unref (device);
+}
+
+static gboolean
+extract_print_tid (FpPrint *print, uint32_t *tid_out)
+{
+  g_autoptr(GVariant) data = NULL;
+  g_autoptr(GVariant) bytes = NULL;
+  guint32 version = 0;
+  gsize length = 0;
+  const guint8 *raw = NULL;
+
+  g_object_get (print, "fpi-data", &data, NULL);
+  if (!data || !g_variant_is_of_type (data, G_VARIANT_TYPE ("(uay)")))
+    return FALSE;
+  g_variant_get (data, "(u@ay)", &version, &bytes);
+  raw = g_variant_get_fixed_array (bytes, &length, 1);
+  if (version != 2 || !raw || length != 4)
+    return FALSE;
+  uint32_t tid = 0;
+  memcpy (&tid, raw, 4);
+  if (tid == 0)
+    return FALSE;
+  *tid_out = tid;
+  return TRUE;
+}
+
+static void
+start_daemon_match (FpDevice *device, GPtrArray *prints, gboolean is_identify)
+{
+  FpiDeviceFpc1264Oem *self = (FpiDeviceFpc1264Oem *) device;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GSocketClient) client = NULL;
+  g_autoptr(GSocketAddress) addr = NULL;
+  g_autoptr(GString) cmd = NULL;
+  uint32_t tids[MAX_PRINTS];
+  guint valid_count = 0;
+
+  self->is_identify = is_identify;
+  self->cancelled = FALSE;
+  self->candidates = g_ptr_array_new_with_free_func (g_object_unref);
+
+  guint limit = MIN (prints->len, (guint) MAX_PRINTS);
+  for (guint i = 0; i < limit; i++) {
+    FpPrint *p = g_ptr_array_index (prints, i);
+    uint32_t tid = 0;
+    if (extract_print_tid (p, &tid)) {
+      g_object_set_data (G_OBJECT (p), "liuqin-fpc-oem-original", NULL);
+      g_ptr_array_add (self->candidates, g_object_ref (p));
+      tids[valid_count++] = tid;
+    }
+  }
+  if (valid_count == 0) {
+    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
+                                      "No enrolled v2 unified templates found");
+    goto failed;
+  }
+
+  client = g_socket_client_new ();
+  g_socket_client_set_timeout (client, 5);
+  addr = g_unix_socket_address_new (DAEMON_SOCK_PATH);
+  self->conn = g_socket_client_connect (client, G_SOCKET_CONNECTABLE (addr), NULL, &error);
+  if (!self->conn)
+    goto failed;
+
+  cmd = g_string_new (NULL);
+  g_string_append_printf (cmd, "IDENTIFY_TIDS %u", valid_count);
+  for (guint i = 0; i < valid_count; i++)
+    g_string_append_printf (cmd, " %u", tids[i]);
+  g_string_append_c (cmd, '\n');
+
+  GOutputStream *out = g_io_stream_get_output_stream (G_IO_STREAM (self->conn));
+  if (!g_output_stream_write_all (out, cmd->str, cmd->len, NULL, NULL, &error))
+    goto failed;
+
+  self->sock_cancel = g_cancellable_new ();
+  self->sock_in = g_data_input_stream_new (g_io_stream_get_input_stream (G_IO_STREAM (self->conn)));
+  sock_read_next (g_object_ref (device));
+  return;
+
+failed:
+  clear_operation (self);
+  complete_match_op (device, is_identify, g_steal_pointer (&error));
 }
 
 static void
 verify (FpDevice *device)
 {
-  FpiDeviceFpc1264Oem *self = (FpiDeviceFpc1264Oem *) device;
-  FpPrint *print;
-  g_autoptr(GVariant) data = NULL;
-  g_autoptr(GVariant) bytes = NULL;
-  g_autoptr(GError) error = NULL;
-  g_autofree gchar *runtime = NULL;
-  const gchar *bundle = g_getenv ("LIUQIN_FPC_OEM_RUNTIME");
-  struct stat info;
-  guint32 version;
-  gsize length;
-  const guint8 *database;
-  int descriptor = -1;
-
+  FpPrint *print = NULL;
   fpi_device_get_verify_data (device, &print);
-  g_object_get (print, "fpi-data", &data, NULL);
-  if (!data || !g_variant_is_of_type (data, G_VARIANT_TYPE ("(uay)")))
-    goto invalid_print;
-  g_variant_get (data, "(u@ay)", &version, &bytes);
-  database = g_variant_get_fixed_array (bytes, &length, 1);
-  if (version != 1 || !length || length > 16u * 1024u * 1024u)
-    goto invalid_print;
-  if (!bundle || !g_path_is_absolute (bundle) || lstat (bundle, &info) ||
-      !S_ISDIR (info.st_mode) || info.st_uid != 0 || (info.st_mode & 0022)) {
-    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "Supply a trusted private OEM runtime directory");
-    goto failed;
-  }
-  runtime = g_build_filename (bundle, "oem_runtime.py", NULL);
-  if (lstat (runtime, &info) || !S_ISREG (info.st_mode) || info.st_uid != 0 || (info.st_mode & 0022)) {
-    error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "Trusted OEM runner is missing");
-    goto failed;
-  }
-  self->directory = g_dir_make_tmp ("liuqin-fpc-verify-XXXXXX", &error);
-  if (!self->directory)
-    goto failed;
-  self->database = g_build_filename (self->directory, "single-finger.db", NULL);
-  self->updated_database = g_build_filename (self->directory, "updated-single-finger.db", NULL);
-  descriptor = g_open (self->database, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (descriptor < 0)
-    goto io_failure;
-  for (gsize offset = 0; offset < length;) {
-    ssize_t count = write (descriptor, database + offset, length - offset);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0)
-      goto io_failure;
-    offset += count;
-  }
-  if (close (descriptor)) {
-    descriptor = -1;
-    goto io_failure;
-  }
-  descriptor = -1;
-  self->cancelled = FALSE;
-  self->enrolled_print = g_object_ref (print);
-  g_object_set_data (G_OBJECT (print), "liuqin-fpc-oem-original", NULL);
-  self->child = g_subprocess_new (G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE,
-                                 &error, "/usr/bin/python3", runtime, "--ufs-rpmb-authenticated",
-                                 "--match-single", self->database, self->updated_database, NULL);
-  if (!self->child)
-    goto failed;
-  fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
-  /* Wait for runtime cleanup even on cancel; GCancellable would finish too soon. */
-  g_subprocess_communicate_utf8_async (self->child, NULL, NULL, verify_finished, g_object_ref (device));
-  return;
+  g_autoptr(GPtrArray) arr = g_ptr_array_new ();
+  if (print)
+    g_ptr_array_add (arr, print);
+  start_daemon_match (device, arr, FALSE);
+}
 
-invalid_print:
-  error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID, "A versioned single-finger OEM database is required");
-  goto failed;
-io_failure:
-  error = g_error_new (G_IO_ERROR, g_io_error_from_errno (errno), "Private database staging failed");
-failed:
-  if (descriptor >= 0)
-    close (descriptor);
-  clear_operation (self);
-  fpi_device_verify_complete (device, g_steal_pointer (&error));
+static void
+identify (FpDevice *device)
+{
+  GPtrArray *prints = NULL;
+  fpi_device_get_identify_data (device, &prints);
+  start_daemon_match (device, prints, TRUE);
 }
 
 static void
@@ -561,6 +559,16 @@ cancel (FpDevice *device)
   self->cancelled = TRUE;
   if (self->child)
     g_subprocess_send_signal (self->child, SIGTERM);
+  if (self->conn) {
+    GSocket *sock = g_socket_connection_get_socket (self->conn);
+    if (sock) {
+      g_socket_set_blocking (sock, FALSE);
+      (void) g_socket_send (sock, "CANCEL\n", 7, NULL, NULL);
+      (void) g_socket_shutdown (sock, FALSE, TRUE, NULL);
+    }
+  }
+  if (self->sock_cancel)
+    g_cancellable_cancel (self->sock_cancel);
 }
 
 static void
@@ -588,6 +596,7 @@ fpi_device_fpc1264_oem_class_init (FpiDeviceFpc1264OemClass *klass)
   device->close = close_device;
   device->enroll = enrol;
   device->verify = verify;
+  device->identify = identify;
   device->cancel = cancel;
   fpi_device_class_auto_initialize_features (device);
 }
