@@ -1,0 +1,80 @@
+#!/bin/bash
+# Desk-mode battery charge limiter for Xiaomi Pad 6 Pro (liuqin).
+# Automatically uses native PMIC Glink XM_PROP_NIGHT_CHARGING / XM_PROP_INPUT_SUSPEND
+# when available in kernel (Wave 2+), or falls back to thermal_level_requested=15.
+set -euo pipefail
+
+CONF="/etc/liuqin-charge-limit.conf"
+XM_DIR="/sys/devices/platform/pmic-glink/pmic_glink.power-supply.0/xiaomi"
+BAT_DIR="/sys/class/power_supply/qcom-battmgr-bat"
+USB_DIR="/sys/class/power_supply/qcom-battmgr-usb"
+
+load_conf() {
+  ENABLED=0
+  STOP_PCT=80
+  RESUME_PCT=75
+  if [ -r "$CONF" ]; then . "$CONF"; fi
+}
+
+apply_once() {
+  load_conf
+  local cap status
+  cap=$(cat "$BAT_DIR/capacity" 2>/dev/null || echo 0)
+  status=$(cat "$BAT_DIR/status" 2>/dev/null || echo Unknown)
+
+  if [ "$ENABLED" != "1" ]; then
+    [ -w "$XM_DIR/night_charging" ] && echo 0 > "$XM_DIR/night_charging" 2>/dev/null || true
+    [ -w "$XM_DIR/input_suspend" ] && echo 0 > "$XM_DIR/input_suspend" 2>/dev/null || true
+    [ -w "$XM_DIR/thermal_level_requested" ] && echo 0 > "$XM_DIR/thermal_level_requested" 2>/dev/null || true
+    return 0
+  fi
+
+  # Prefer Xiaomi ADSP hardware night_charging / input_suspend when exposed
+  if [ -w "$XM_DIR/night_charging" ] && [ -w "$XM_DIR/input_suspend" ]; then
+    if [ "$cap" -ge "$STOP_PCT" ]; then
+      echo 1 > "$XM_DIR/night_charging" 2>/dev/null || true
+      echo 1 > "$XM_DIR/input_suspend" 2>/dev/null || true
+    elif [ "$cap" -le "$RESUME_PCT" ]; then
+      echo 0 > "$XM_DIR/input_suspend" 2>/dev/null || true
+      echo 0 > "$XM_DIR/night_charging" 2>/dev/null || true
+    fi
+  elif [ -w "$XM_DIR/thermal_level_requested" ]; then
+    if [ "$cap" -ge "$STOP_PCT" ]; then
+      echo 15 > "$XM_DIR/thermal_level_requested" 2>/dev/null || true
+    elif [ "$cap" -le "$RESUME_PCT" ]; then
+      echo 0 > "$XM_DIR/thermal_level_requested" 2>/dev/null || true
+    fi
+  fi
+}
+
+case "${1:-status}" in
+  status)
+    load_conf
+    echo "enabled=$ENABLED stop=${STOP_PCT}% resume=${RESUME_PCT}%"
+    echo "battery=$(cat "$BAT_DIR/capacity" 2>/dev/null)% status=$(cat "$BAT_DIR/status" 2>/dev/null) uA=$(cat "$BAT_DIR/current_now" 2>/dev/null) usb_online=$(cat "$USB_DIR/online" 2>/dev/null)"
+    for k in input_suspend night_charging thermal_level_requested pen_soc; do
+      if [ -r "$XM_DIR/$k" ]; then echo "  xiaomi/$k=$(cat "$XM_DIR/$k" 2>/dev/null || echo n/a)"; fi
+    done
+    ;;
+  on|80)
+    STOP="${2:-80}"
+    RESUME=$((STOP - 5))
+    printf 'ENABLED=1\nSTOP_PCT=%s\nRESUME_PCT=%s\n' "$STOP" "$RESUME" > "$CONF"
+    systemctl enable --now liuqin-charge-limit.timer >/dev/null 2>&1 || true
+    apply_once
+    echo "Desk-mode charge limit ENABLED (stop=${STOP}%, resume=${RESUME}%)"
+    ;;
+  off)
+    printf 'ENABLED=0\nSTOP_PCT=80\nRESUME_PCT=75\n' > "$CONF"
+    apply_once
+    systemctl disable --now liuqin-charge-limit.timer >/dev/null 2>&1 || true
+    echo "Desk-mode charge limit DISABLED (normal 100% charging)"
+    ;;
+  apply)
+    apply_once
+    ;;
+  *)
+    echo "Usage: liuqin-charge-limit {status|on [pct]|80|off}" >&2
+    exit 1
+    ;;
+esac
