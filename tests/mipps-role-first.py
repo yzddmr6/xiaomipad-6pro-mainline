@@ -448,3 +448,66 @@ with tempfile.TemporaryDirectory() as directory:
         profiles = [auth.current_charge_profile(str(fixture.root), pd_auth) for pd_auth in (True, False)]
     check('a high charge still records the negotiated fast-charge profile',
           profiles == [('MiPPS', 67), ('PPS', 67)], profiles)
+
+with tempfile.TemporaryDirectory() as directory:
+    fixture = Fixture(directory)
+    writes = []
+    def spy_write(root, name, value):
+        writes.append((name, value))
+        return original_write_node(root, name, value)
+    auth.write_node = spy_write
+    auth.clear_verdict(str(fixture.root))
+    check('clear_verdict skips redundant write when pd_verifed is already 0',
+          not writes, writes)
+    fixture.set('pd_verifed', '1')
+    auth.clear_verdict(str(fixture.root))
+    check('clear_verdict clears pd_verifed once when it is 1',
+          writes == [('pd_verifed', '0')] and (fixture.root / 'pd_verifed').read_text().strip() == '0',
+          writes)
+    writes.clear()
+    (fixture.root / 'pd_verifed').write_text('1\n')
+    def unreadable_read(root, name):
+        if name == 'pd_verifed':
+            raise OSError('unreadable')
+        return original_read_node(root, name)
+    auth.read_node = unreadable_read
+    auth.clear_verdict(str(fixture.root))
+    auth.read_node = original_read_node
+    check('clear_verdict still writes 0 when pd_verifed cannot be read',
+          writes == [('pd_verifed', '0')], writes)
+
+with tempfile.TemporaryDirectory() as directory:
+    fixture = Fixture(directory)
+    fixture.set('real_type', 'PD')
+    fixture.set('adapter_svid', '0000')
+    fixture.set('adapter_id', '00000000')
+    log = fixture.run_main()
+    check('a 90W-style Xiaomi adapter without sysfs adapter_id authenticates via HMAC recovery',
+          'adapter_id_source=hmac_recovered' in log and
+          f'adapter_id={ADAPTER_ID}' in log and
+          fixture.vdm_calls() == [1, 2, 3, 4, 5, 7, 6] and
+          auth.pd_verified(fixture.root) and
+          fixture.state_value() == 'mipps ' + ATTACH, log)
+
+with tempfile.TemporaryDirectory() as directory:
+    recovered = auth.recover_adapter_id_from_hmac(
+        auth.KEYS[SEED_INDEX], CHALLENGE, 'ff' * 16)
+    check('HMAC recovery rejects an invalid 128-bit digest', recovered is None, recovered)
+
+with tempfile.TemporaryDirectory() as directory:
+    fixture = Fixture(directory)
+    fixture.set('real_type', 'PD')
+    fixture.set('power_max', '15')
+    polls = [0]
+    def poll_profile(_root, name):
+        if name == 'real_type':
+            polls[0] += 1
+            if polls[0] >= 3:
+                fixture.set('real_type', 'PD_PPS')
+                fixture.set('power_max', '67')
+        return original_read_node(_root, name)
+    auth.read_node = poll_profile
+    profile = auth.wait_charge_profile(str(fixture.root), pd_auth=True, timeout=2.0)
+    auth.read_node = original_read_node
+    check('wait_charge_profile waits briefly for PD -> PD_PPS upgrade after MiPPS auth',
+          profile == ('MiPPS', 67), profile)
