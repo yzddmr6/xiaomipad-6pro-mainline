@@ -1,0 +1,6 @@
+[Unit]
+Description=Enforce Xiaomi Pad 6 Pro desk-mode battery charge limit
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/liuqin-charge-limit apply

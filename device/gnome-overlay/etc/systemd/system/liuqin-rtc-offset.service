@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore and persist offline PMIC RTC delta-offset time on liuqin
+DefaultDependencies=no
+After=local-fs.target fake-hwclock-load.service
+Before=sysinit.target time-set.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/liuqin-rtc-offset load
+ExecStop=/usr/local/libexec/liuqin-rtc-offset save
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,6 @@
+[Unit]
+Description=Periodically save PMIC RTC delta-offset when NTP synced
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/liuqin-rtc-offset save

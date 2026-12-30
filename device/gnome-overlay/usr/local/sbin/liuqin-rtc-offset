@@ -1,0 +1,59 @@
+#!/bin/bash
+# Offline accurate timekeeping for Xiaomi Pad 6 Pro (liuqin).
+# TZ write-locks PMIC rtc0 (stays in 1973), but rtc0/since_epoch ticks continuously
+# across reboots and power-off. Saving (wall_epoch - rtc_epoch) lets early boot
+# reconstruct exact wall-clock time offline with ~1s accuracy.
+set -euo pipefail
+
+RTC_EPOCH_FILE="/sys/class/rtc/rtc0/since_epoch"
+STATE_FILE="/var/lib/liuqin-rtc-offset/state"
+MIN_VALID_WALL=1735689600   # 2025-01-01T00:00:00Z
+MAX_VALID_WALL=2145916800   # 2038-01-01T00:00:00Z
+
+[ -r "$RTC_EPOCH_FILE" ] || exit 0
+rtc_now=$(cat "$RTC_EPOCH_FILE")
+wall_now=$(date -u +%s)
+
+case "${1:-}" in
+  save)
+    # Only save when system clock is sane (and ideally NTP synced or already restored)
+    if [ "$wall_now" -lt "$MIN_VALID_WALL" ] || [ "$wall_now" -gt "$MAX_VALID_WALL" ]; then
+      echo "liuqin-rtc-offset: skip save (wall=$wall_now out of range)" >&2
+      exit 0
+    fi
+    offset=$((wall_now - rtc_now))
+    tmp="${STATE_FILE}.tmp.$$"
+    printf 'OFFSET=%s\nSAVED_WALL=%s\nSAVED_RTC=%s\n' "$offset" "$wall_now" "$rtc_now" > "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+    echo "liuqin-rtc-offset: saved offset=${offset}s (wall=${wall_now}, rtc=${rtc_now})"
+    ;;
+  load)
+    [ -r "$STATE_FILE" ] || exit 0
+    # shellcheck disable=SC1090
+    . "$STATE_FILE"
+    [ -n "${OFFSET:-}" ] && [ -n "${SAVED_WALL:-}" ] && [ -n "${SAVED_RTC:-}" ] || exit 0
+    # If RTC reset (e.g., battery completely drained to 0V), fall back to SAVED_WALL
+    if [ "$rtc_now" -lt "$SAVED_RTC" ]; then
+      echo "liuqin-rtc-offset: rtc reset detected (${rtc_now} < ${SAVED_RTC}); skipping delta"
+      exit 0
+    fi
+    computed=$((rtc_now + OFFSET))
+    # Sanity checks: monotonic forward, within valid epoch range, and only advance if ahead
+    if [ "$computed" -ge "$SAVED_WALL" ] && [ "$computed" -le "$MAX_VALID_WALL" ]; then
+      if [ "$computed" -gt "$wall_now" ]; then
+        date -u -s "@$computed" >/dev/null
+        echo "liuqin-rtc-offset: restored offline wall clock to $(date -u -Iseconds) (+$((rtc_now - SAVED_RTC))s elapsed while off)"
+      else
+        echo "liuqin-rtc-offset: system clock already >= computed ($wall_now >= $computed)"
+      fi
+    fi
+    ;;
+  status)
+    echo "rtc_now=$rtc_now wall_now=$wall_now ($(date -u -Iseconds))"
+    [ -r "$STATE_FILE" ] && cat "$STATE_FILE" || echo "no state saved yet"
+    ;;
+  *)
+    echo "Usage: $0 {load|save|status}" >&2
+    exit 1
+    ;;
+esac
