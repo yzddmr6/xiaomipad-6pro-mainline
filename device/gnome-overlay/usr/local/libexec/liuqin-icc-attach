@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+# Wait briefly for mutter/colord to register the display device after login
+for _i in 1 2 3 4 5 6 7 8 9 10; do
+  DEV_ID=$(colormgr get-devices-by-kind display 2>/dev/null | awk '/Device ID:/{print $3; exit}')
+  PROF_PATH=$(colormgr get-profiles 2>/dev/null | awk '/Object Path:/{p=$3} /Filename:.*liuqin-csot-m81-d65\.icc/{print p; exit}')
+  if [ -n "$DEV_ID" ] && [ -n "$PROF_PATH" ]; then
+    # Only attach if user hasn't explicitly chosen a different default profile later
+    MARKER="${XDG_CONFIG_HOME:-$HOME/.config}/liuqin-d65-icc-applied"
+    if [ ! -f "$MARKER" ]; then
+      colormgr device-add-profile "$DEV_ID" "$PROF_PATH" >/dev/null 2>&1 || true
+      colormgr device-make-profile-default "$DEV_ID" "$PROF_PATH" >/dev/null 2>&1 || true
+      mkdir -p "$(dirname "$MARKER")"
+      date -Iseconds > "$MARKER"
+      echo "liuqin-icc-attach: attached $PROF_PATH to $DEV_ID"
+    fi
+    exit 0
+  fi
+  sleep 1
+done
+echo "liuqin-icc-attach: display device not ready"
+exit 0
