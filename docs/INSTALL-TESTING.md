@@ -353,6 +353,25 @@ python3 tools/liuqin-devmode-ssh.py --serial DEVICE_SERIAL root
 `liuqin-slpi.service` 将被跳过，SLPI 不再启动。标记存在期间自动旋转不可用；删除该文件并重启即可恢复启动 SLPI。
 切勿直接修改 `/etc/systemd/system/liuqin-slpi.service`：boot 镜像会校验该文件，文件被改动后将拒绝启动该根分区。
 
+### 排查 GDM 启动前后的疑似重启
+
+正常启动后，可在平板上的源码目录中执行以下只读检查。无需重启、修改服务或调整电源设置。
+
+```sh
+sudo python3 tools/liuqin-gdm-boots.py --boots 10
+```
+
+报告列出 SLPI、GDM 和 GNOME 登录界面相关单元首次启动前后的单调时钟时间（毫秒）。
+比较 GDM 开始启动与完成启动的时间可以了解服务启动耗时。单元启动成功并不保证屏幕显示正常。
+
+`short-after-gdm` 表示某次历史启动的日志在 40 秒内结束，已记录 GDM 启动成功，
+但没有登录界面单元启动成功或关机的记录。40 秒仅为排查用的经验阈值，当前启动不计入。
+如果多次出现该标记，建议进一步排查。日志不完整、手动复位或使用其他登录界面也可能产生相同现象。
+缺少历史日志无法排除复位。
+
+请另行说明设备型号、系统版本、屏幕现象，以及是否自行延迟 GDM 启动或修改 GPU 电源策略。
+报告不包含日志正文和启动标识，分享前仍请检查。离线测试命令为 `python3 tests/gdm-boots.py`。
+
 ## 恢复 Android
 
 仅恢复 Android 会清除 Ubuntu，需要使用匹配的原厂 Fastboot ROM 完成系统恢复和 userdata 初始化。
