@@ -445,6 +445,30 @@ unavailable while the marker exists; delete it and reboot to start SLPI again.
 Never edit `/etc/systemd/system/liuqin-slpi.service` itself: the boot image
 verifies that file and refuses to start a root on which it has been modified.
 
+### Checking possible early restarts near GDM
+
+After a normal boot, run this optional read-only check on the tablet from
+the source tree. No reboot, service change or power setting is required.
+
+```sh
+sudo python3 tools/liuqin-gdm-boots.py --boots 10
+```
+
+The report lists the first recorded unit transitions for SLPI, GDM and the
+GNOME greeter in monotonic milliseconds. Compare the GDM starting and started
+times to see how long service startup took. A unit start does not prove that
+the display worked.
+
+`short-after-gdm` flags a previous journal ending before 40 seconds with a
+GDM start but no recorded greeter start or shutdown. The cutoff is a
+screening heuristic. The current boot is excluded. Repeated matches are a
+reason to investigate. Incomplete journals, manual resets and other greeters
+can produce the same pattern. Missing history cannot rule out a reset.
+
+Report the model, build, observed screen behavior and any local GDM delay or
+GPU power override separately. The output omits log text and boot IDs. Review
+it before sharing. Run `python3 tests/gdm-boots.py` for the offline tests.
+
 ## Recovery
 
 Returning to Android alone erases the Ubuntu installation and requires a
